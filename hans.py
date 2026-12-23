@@ -24,6 +24,7 @@ from mcp.client.stdio import stdio_client, StdioServerParameters
 from mcp.types import Tool, Root, ListRootsResult
 from pathlib import Path
 from requests.models import HTTPError
+from pydantic_monty import Monty, CollectString, MontyError
 
 # default for all models, unless over-ridden in providers.json
 DEFAULT_MAX_TOKENS = 2048
@@ -55,6 +56,10 @@ mcp_server_config: dict = {}
 mcp_tools: list[tuple[str, Tool]] = []
 
 _mcp_tools_lock = threading.Lock()
+
+# When code mode is enabled the LLM is given only 'search' and 'execute_code' tools. It is instructed 
+# to write Python (run in the Monty sandbox) to call MCP tools
+codemode: bool = False
 
 # providers config, read from providers.json at startup and on /model command
 # provider name -> provider config
@@ -359,10 +364,49 @@ def load_mcp_config() -> dict:
       else:
         mcp_server_config[server_name] = server_cfg
 
+SEARCH_TOOL = {
+  'type': 'function',
+  'function': {
+    'name': 'search',
+    'description': "Find available tools."
+                   "Runs Python code that filters the list variable `tools`, and returns the last expression and anything printed. "
+                   "Each item of `tools` is a dict with keys 'server', 'name', 'description' and 'input_schema' (a JSON schema). "
+                   "Example: [t['name'] for t in tools if t['server'] == 'git']. "
+                   "Use to get tools and their args before calling execute_code. "
+                   "Keep output small by returning only the fields you need.",
+    'parameters': {
+      'type': 'object',
+      'properties': { 'code': { 'type': 'string', 'description': 'Python code that filters `tools`.' } },
+      'required': ['code']
+    }
+  }
+}
+
+EXECUTE_CODE_TOOL = {
+  'type': 'function',
+  'function': {
+    'name': 'execute_code',
+    'description': "Run Python code in a sandbox to do work using tools. The function `call_tool(server, tool, args)` calls a tool and returns its result as a dict, "
+                   "or a dict with an 'error' key if the call failed or the user denied it. Use print() for output; the last expression is returned as the result. "
+                   "Chain several tool calls in one script and process results in code, so that only the final answer is returned. "
+                   "Only a subset of Python is available: no third-party libraries, no file or network access except through call_tool.",
+    'parameters': {
+      'type': 'object',
+      'properties': { 'code': { 'type': 'string', 'description': 'Python code to run.' } },
+      'required': ['code']
+    }
+  }
+}
+
+CODEMODE_TOOL_NAMES = {'search', 'execute_code'}
+
 def get_tools() -> list[dict]:
-  """Append any tools discovered from the connected MCP server, converted to
-  the OpenAI-compatible function-calling schema.
+  """Return the tools discovered from the connected MCP servers, converted to
+  the OpenAI-compatible function-calling schema. 
+  In code mode, return just the search and execute_code tools.
   """
+  if codemode:
+    return [SEARCH_TOOL, EXECUTE_CODE_TOOL]
   tools = []
   for server_name, tool in mcp_tools:
     tools.append({
@@ -504,6 +548,112 @@ def run_tool(tool_function, tool_args) -> dict:
   except Exception as err:
     print(RED + f'Failed to call MCP tool {tool_function}: {err}' + COL_END)
     return { 'error': str(err) }
+
+
+# ---------- Code mode --------------------------------------------------------
+
+CODEMODE_OUTPUT_LIMIT = 20000
+CODEMODE_LIMITS = { 'max_feed_duration_secs': 10, 'max_memory': 256 * 1024 * 1024 }
+
+def _truncate(text: str) -> str:
+  if len(text) <= CODEMODE_OUTPUT_LIMIT:
+    return text
+  return text[:CODEMODE_OUTPUT_LIMIT] + f'\n... [truncated, {len(text) - CODEMODE_OUTPUT_LIMIT} more characters. Narrow the output.]'
+
+def run_in_monty(code: str, inputs: dict, external_functions: dict) -> dict:
+  """Run Python code in the Monty sandbox, which can only reach the host through the given functions.
+  If successful, returns the result of the last expression and the printed stdout.
+  If error, returns an error the model can use to correct its code and the printed stdout."""
+  stdout = CollectString()
+  try:
+    with Monty() as pool:
+      with pool.checkout(limits=CODEMODE_LIMITS) as session:
+        value = session.feed_run(code, inputs=inputs, external_lookup=external_functions, print_callback=stdout)
+  except MontyError as err:
+    result = { 'error': f'{type(err).__name__}: {err}' }
+    if stdout.output:
+      result['stdout'] = _truncate(stdout.output)
+    return result
+  except Exception as err:
+    return { 'error': f'Sandbox failure: {err}' }
+  result = {}
+  if stdout.output:
+    result['stdout'] = _truncate(stdout.output)
+  if value is not None:
+    text = json.dumps(value, default=repr, ensure_ascii=False)
+    result['result'] = json.loads(text) if len(text) <= CODEMODE_OUTPUT_LIMIT else _truncate(text)
+  return result
+
+def _tool_catalog() -> list[dict]:
+  with _mcp_tools_lock:
+    discovered = list(mcp_tools)
+  return [{ 'server': server_name, 'name': tool.name, 'description': tool.description or '', 'input_schema': tool.input_schema }
+          for server_name, tool in discovered]
+
+def _call_tool_from_sandbox(server: str, tool: str, args: dict | None = None) -> dict:
+  """The call_tool function exposed to sandboxed code. Each call goes through run_tool, so the user approves it as usual."""
+  if not isinstance(args, (dict, type(None))):
+    raise TypeError('args must be a dict')
+  if not any(t['server'] == server and t['name'] == tool for t in _tool_catalog()):
+    raise ValueError(f"unknown tool '{tool}' on server '{server}'. Use the search tool to find available tools.")
+  name = f'{server}__{tool}'
+  print(f'{DK_GREY}Sandbox is running tool: {server} {tool} {args or {}}{COL_END}')
+  return run_tool(name, args or {})
+
+def run_codemode_tool(name: str, args: dict) -> tuple[dict, bool]:
+  """Run the search or execute_code tool. Returns the result, and whether the call itself was malformed."""
+  code = args.get('code')
+  if not isinstance(code, str) or not code.strip():
+    return { 'error': "Missing required argument 'code': a non-empty string of Python code." }, True
+  if name == 'search':
+    print(f'{DK_GREY}Searching tools{COL_END}')
+    catalog = _tool_catalog()
+    if not catalog:
+      return { 'error': 'No tools are available, as the MCP servers are still connecting or failed to connect. Try again shortly.' }, False
+    return run_in_monty(code, { 'tools': catalog }, {}), False
+  code_block = "\n".join("| " + line for line in code.splitlines())
+  print(f'{DK_GREY}Running sandbox code:\n{code_block}{COL_END}')
+  return run_in_monty(code, {}, { 'call_tool': _call_tool_from_sandbox }), False
+
+CODEMODE_RECORD_LIMIT = 2000
+
+def codemode_record(messages: list[dict]) -> str:
+  """Create a record containing the code that was run successfully, so the model can know what it did in earlier turns."""
+
+  # collect results for each tool call
+  results = {}
+  for m in messages:
+    if m.get('role') == 'tool':
+      try:
+        results[m.get('tool_call_id')] = json.loads(m.get('content') or '{}')
+      except json.JSONDecodeError:
+        results[m.get('tool_call_id')] = {}
+
+  # collect the executed code blocks from all the tool results 
+  blocks = []
+  for m in messages:
+    for tc in m.get('tool_calls') or []:
+      if tc['function']['name'] != 'execute_code':
+        continue
+      result = results.get(tc.get('id'))
+      if not isinstance(result, dict) or 'error' in result:
+        continue
+      try:
+        code = json.loads(tc['function'].get('arguments') or '{}').get('code') or ''
+      except (json.JSONDecodeError, AttributeError):
+        continue
+      if len(code) > CODEMODE_RECORD_LIMIT:
+        code = code[:CODEMODE_RECORD_LIMIT] + '\n# ... [truncated]'
+      blocks.append(f'```python\n{code}\n```')
+  if not blocks:
+    return ''
+  return '[Code run with execute_code for this answer (outputs not kept):]\n' + '\n'.join(blocks) + '\n\n'
+
+def check_codemode_available() -> bool:
+  if not mcp_server_config:
+    print(f'{YELLOW}Code mode is only useful with MCP servers, and none are configured. Continuing without code mode.{COL_END}')
+    return False
+  return True
 
 
 # ---------- LLM interface ----------------------------------------------------
@@ -1119,8 +1269,19 @@ class Chat:
     main_clause = "You are a helpful assistant called Hans. Please answer questions briefly and professionally, without asking follow up questions. Format all responses using markdown. Don't use markdown tables with more than 4 columns."
     stop_clause = f" You must finish each answer with a '{STOP_CHAR}' stop character."
     prompt = main_clause + (stop_clause if self.model['stop_char'] else '')
+    if codemode:
+      prompt += (f"You are in Code Mode. You have two tools: search and execute_code. To do anything, write Python code. "
+                 f"The code runs in a sandbox that supports a subset of Python (no third-party libraries, limited standard library, no file or network access). "
+                 f"First use search to find the tools you need and their input schemas, then use execute_code, "
+                 f"which provides call_tool(server, tool, args) to call them. Do several tool calls in one script, using loops and try/except, "
+                 f"and return only what is needed. Use print() for output; the last expression is also returned. "
+                 f"Once you have answered, tool calls and their outputs are removed from the conversation to save space. "
+                 f"A note is added in their place with the code you ran successfully. "
+                 f"To get the data again, or to act on it, call the tools again. "
+                 f"The available MCP servers are: {', '.join(mcp_server_config)}.")
     if mcp_tools:
-      prompt += f" The current working directory is {working_dir}. You will be asked to confirm any tool calls that are outside the working directory."
+      prompt += f" The current working directory is {working_dir}. The user will be asked to confirm any tool calls that go outside the working directory."
+
     return {
       'role': 'system',
       'content': prompt
@@ -1139,6 +1300,8 @@ class Chat:
 
     # tracks the conversation message index where tool_calls started, so tool calls can be pruned afterwards
     tool_call_start = None
+    # in code mode, keep a record of the executed code so it can be included with the final answer
+    codemode_executed_code = ''
 
     # limits consecutive turns with tool call errors, so a model can't loop forever
     bad_tool_calls = 0
@@ -1193,8 +1356,13 @@ class Chat:
             content = json.dumps({ 'error': f'Invalid JSON arguments: {err}. Received: {raw_args[:500]}.{hint} '
                                             'Retry the call with valid JSON arguments.' })
           else:
-            print(f"{DK_GREY}Calling tool: {fn.replace('__', ' ')} {args}{COL_END}")
-            content = json.dumps(run_tool(fn, args))
+            if codemode and fn in CODEMODE_TOOL_NAMES:
+              result, malformed = run_codemode_tool(fn, args)
+              turn_had_bad_call = turn_had_bad_call or malformed
+            else:
+              print(f"{DK_GREY}Calling tool: {fn.replace('__', ' ')} {args}{COL_END}")
+              result = run_tool(fn, args)
+            content = json.dumps(result)
           self.conversation.append({ 'role': 'tool', 'tool_call_id': tc['id'], 'name': fn, 'content': content })
 
         bad_tool_calls = bad_tool_calls + 1 if turn_had_bad_call else 0
@@ -1215,11 +1383,18 @@ class Chat:
       # if we were making tool_calls, then at this point the tool calling is over and answer should contain the final result 
       if tool_call_start is not None:
         # we can now prune the tool_calls and tool results to save tokens.
+        # for codemode we condense multiple tool calls down to a record containing the executed code so the model knows what it did.
+        codemode_executed_code = codemode_record(self.conversation[tool_call_start:]) if codemode else ''
         self.conversation = self.conversation[:tool_call_start]
         tool_call_start = None
       
       if answer is None:
         answer = ''
+
+      if codemode_executed_code and answer.strip():
+        # in code mode, prepend the answer with the code that produced it
+        answer = codemode_executed_code + answer
+      codemode_executed_code = ''
 
       if not answer.strip():
         # no answer and no tool calls, so there is nothing to add to the conversation
@@ -1396,6 +1571,7 @@ try:
   parser.add_argument('-q', '--quick', action='store_true', help='quick mode. Ask a single question then exit. If not set, defaults to conversation mode.')
   parser.add_argument('-m', '--model', type=str, default=None, metavar='MODEL', help='choose which model to use. Models are defined in providers.json. Model should be specified as <provider>/<model-name> or just <model-name> if unique. Defaults to defaultModel from providers.json, or the first model listed.')
   parser.add_argument('-i', '--image', type=str, default='',  help='Path to an image file, for image-to-text inference (using llava model).')
+  parser.add_argument('--codemode', action='store_true', help='code mode. Instead of exposing every MCP tool to the model, expose only search and execute_code tools. The model writes Python that calls MCP tools, run in a Monty sandbox.')
   args = parser.parse_args()
   # take any command line text
   prompt = ' '.join(args.text)
@@ -1417,6 +1593,7 @@ try:
       sys.exit(1)
     load_mcp_config()
     load_permissions()
+    codemode = args.codemode and check_codemode_available()
     connect_mcp_servers()
     chat = Chat(model)
     chat.start(prompt, args.quick)

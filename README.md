@@ -17,7 +17,8 @@ It supports:
 * context management, auto-compaction
 * token usage reporting
 * MCP tool calling
-* permissions for tool calls
+* tool call permissions
+* Code Mode, using model-generated Python to run tools
 
 ## Requirements
 
@@ -108,8 +109,6 @@ Commands can be entered at the chat prompt using the `/` prefix:
 * `/model <model>`: Change the current model. No argument shows the current model and the available models.
 * `/usage`: Show token usage for the session (totals, and per model if you have switched models). Providers that don't report usage are flagged as partial.
 * `/quit` : Exit.
-
-After each response, a grey line shows the tokens used by that turn (including tool-call rounds and compaction) and the session total. It is hidden when output is piped. Set `ASK_DEBUG_USAGE=1` to print the raw usage object received from the provider.
   
 ## Providers and models
 
@@ -149,14 +148,6 @@ To configure your choice of MCP servers and tools, create a `mcp.json` file in t
 
 You will be asked for permission when a tool call is made. You can choose to allow or deny all subsequent calls to the same tool. These choices are saved under the `permissions` key in `settings.json`, and apply to future sessions.
 
-```json
-{
-  "permissions": {
-    "allow": ["filesystem__read_file"],
-    "deny": ["filesystem__delete_file"]
-  }
-}
-```
 
 ## File system access
 
@@ -165,3 +156,24 @@ The working directory is used to restrict MCP tool access to your file system. I
 If a tool call has a path argument outside the working directory, you will always be prompted, regardless of whether the tool call is set to 'allow' in your permissions settings. 
 
 In your MCP config, use the `${cwd}` placeholder in a MCP server's `args`, `cwd`, `env` or `url` parameters - it will be replaced with the working directory whenever a tool is called.
+
+## Code mode
+
+When using MCP servers, exposing every tool definition to the model can use a lot of [context](https://www.anthropic.com/engineering/code-execution-with-mcp). When the model makes sequential tool calls, the multiple round-trips to the model with intermediate tool results can cause high token usage. [Code Mode](https://blog.cloudflare.com/code-mode/) addresses this by asking the model to write code to call tools, rather than calling tools directly.
+
+Hans supports Code Mode, using a Python sandbox to run model-generated code. To launch it in Code Mode:
+
+```bash
+./hans.py --codemode
+```
+
+When in Code Mode, Hans will expose just two tools to the model:
+
+* `search`: runs Python that filters the catalog of tools (by name, server, description, input schema), so the model finds only the tools it needs. `search` cannot call MCP tools.
+* `execute_code`: runs Python that can call MCP tools with `call_tool(server, tool, args)`. This allows the model to chain several tool calls and process the results in one script, resulting in more efficient token usage.
+
+```bash
+./hans.py --codemode
+```
+
+Code runs in the [Monty](https://github.com/pydantic/monty) sandbox, which has no file system, environment variable or network access. The only way out is through the `call_tool` API, which enables the model's code to call the MCP tools you have configured. Each `call_tool` goes through the normal permission checks described above, so the user can approve or deny them. Monty supports a subset of Python (no third-party libraries and a limited standard library). Runs are limited to 10 seconds of execution and 256MB of memory, and output is truncated if too long.
