@@ -17,7 +17,9 @@ It supports:
 * context management, auto-compaction
 * token usage reporting
 * MCP tool calling
-* tool call permissions
+* MCP tool call permissions
+* built-in tool for running shell commands
+* shell command permissions
 * Code Mode, using model-generated Python to run tools
 
 ## Requirements
@@ -140,20 +142,54 @@ You can change model during use with the `/model` command.
 
 Specify a model using `<provider>/<name>`, or just `<name>` if no other provider has a model with that name.
 
-## MCP servers
+## MCP tools
 
 You can configure MCP servers to allow the model to use custom tools, such as file system access, web fetch and code editing. Tool usage is supported by most modern LLMs.
 
 To configure your choice of MCP servers and tools, create a `mcp.json` file in the same directory as the main script and add your MCP configuration. The JSON format closely matches Claude Desktop's MCP Server config. See the [example MCP config](./mcp.json.example) to get started.
 
+### Tool permissions
+
 You will be asked for permission when a tool call is made. You can choose to allow or deny all subsequent calls to the same tool. These choices are saved under the `permissions` key in `settings.json`, and apply to future sessions.
 
+Your tool allow permissions don't apply when a tool tries to access a path outside the current working directory - see [File system access](#file-system-access).
+
+
+## Built-in tools
+
+Hans has a built-in tool to run shell commands. `hans__run_shell` runs a non-interactive bash command in the working directory and returns its exit code, stdout and stderr. It is always available alongside your MCP tools, and in code mode it is called by model-generated code with `call_tool('hans', 'run_shell', {'command': 'npm test'})`.
+
+Commands have no stdin and long output is shortened, keeping the start and end. Commands time out after 120 seconds by default (the model can ask for longer), and can be interrupted by the user pressing Ctrl-C.
+
+### Shell permissions
+
+You are asked before each new command runs. Choosing 'allow always' or 'deny always' is saved in `settings.json`, with the other tool permissions, as a `shell(<command>)` entry, e.g.
+
+```json
+{
+  "permissions": {
+    "allow": ["shell(npm test)", "shell(git status)", "shell(ls)"],
+    "deny": ["shell(rm)"]
+  }
+}
+```
+
+A permission covers variations of the same command: it is for the executable plus the subcommand (or script) that decides what it does. So `shell(npm test)` allows `npm test -- --watch`, but `npm install` is asked about separately, as is `git push` when only `git status` is allowed. `python -m pytest` and `node build.js` are keyed on the module or script, and `npm run lint` and `npx jest` on the script or package. Other commands are keyed on the executable alone, so `shell(ls)` allows `ls -la src`.
+
+Chained commands (`|`, `&&`, `||`, `;`, `&` and new lines) are split, and each part needs its own permission. If any part is denied, the whole command is refused.
+
+You are always asked, with no 'always' option, if the command is potentially risky:
+* uses `$(...)`, backticks, variable expansion, redirection to a file, here-documents, subshells or background processes,
+* starts other commands or shell code, such as `sudo`, `env`, `xargs`, `bash -c`, `eval`, `find -exec` or `python -c`, or sets environment variables before the command,
+* refers to a path outside the working directory.
+
+This is a best-effort check, so only allow commands that you are happy for the model to run.
 
 ## File system access
 
-The working directory is used to restrict MCP tool access to your file system. It is initially the directory you launched from, and can be changed with the `/cd` command. 
+The working directory is used to restrict tool access to your file system. It is initially the directory you launched from, and can be changed with the `/cd` command. 
 
-If a tool call has a path argument outside the working directory, you will always be prompted, regardless of whether the tool call is set to 'allow' in your permissions settings. 
+If a tool call has a path argument outside the working directory, you will always be prompted, regardless of your tool permission settings. 
 
 In your MCP config, use the `${cwd}` placeholder in a MCP server's `args`, `cwd`, `env` or `url` parameters - it will be replaced with the working directory whenever a tool is called.
 
@@ -176,4 +212,4 @@ When in Code Mode, Hans will expose just two tools to the model:
 ./hans.py --codemode
 ```
 
-Code runs in the [Monty](https://github.com/pydantic/monty) sandbox, which has no file system, environment variable or network access. The only way out is through the `call_tool` API, which enables the model's code to call the MCP tools you have configured. Each `call_tool` goes through the normal permission checks described above, so the user can approve or deny them. Monty supports a subset of Python (no third-party libraries and a limited standard library). Runs are limited to 10 seconds of execution and 256MB of memory, and output is truncated if too long.
+Code runs in the [Monty](https://github.com/pydantic/monty) sandbox, which has no file system, environment variable or network access. The only way out is through the `call_tool` API, which enables the model's code to call the MCP tools you have configured, and the built-in shell tool. Each `call_tool` goes through the normal permission checks described above, so the user can approve or deny them. Monty supports a subset of Python (no third-party libraries and a limited standard library). Runs are limited to 10 seconds of execution and 256MB of memory, and output is truncated if too long.

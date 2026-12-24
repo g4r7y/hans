@@ -4,6 +4,8 @@ import inspect
 import os
 import re
 import shutil
+import signal
+import subprocess
 import sys
 import requests
 import json
@@ -359,6 +361,8 @@ def load_mcp_config() -> dict:
     servers = mcp_config.get('mcpServers') or {}
     for server_name, server_cfg in servers.items():
       err = _validate_mpc_server_config(server_cfg)
+      if server_name == BUILTIN_SERVER:
+        err = f"'{BUILTIN_SERVER}' is reserved for Hans's built-in tools"
       if err:
         print(f'{RED}Invalid MCP server config for {server_name}: {err}. MCP server will not be used.{COL_END}')
       else:
@@ -408,6 +412,15 @@ def get_tools() -> list[dict]:
   if codemode:
     return [SEARCH_TOOL, EXECUTE_CODE_TOOL]
   tools = []
+  for tool in BUILTIN_TOOLS:
+    tools.append({
+      'type': 'function',
+      'function': {
+        'name': f"{tool['server']}__{tool['name']}",
+        'description': tool['description'],
+        'parameters': tool['input_schema']
+      }
+    })
   for server_name, tool in mcp_tools:
     tools.append({
       'type': 'function',
@@ -540,6 +553,8 @@ def approve_tool_call(tool_function: str, tool_args: dict) -> bool:
 
 def run_tool(tool_function, tool_args) -> dict:
   """Call the tool on the connected MCP server and return its result, if the user approves."""
+  if tool_function == SHELL_TOOL_FUNCTION:
+    return run_shell_tool(tool_args)
   if not approve_tool_call(tool_function, tool_args):
     return { 'error': 'The user denied permission to run this tool call.' }
   try:
@@ -548,6 +563,553 @@ def run_tool(tool_function, tool_args) -> dict:
   except Exception as err:
     print(RED + f'Failed to call MCP tool {tool_function}: {err}' + COL_END)
     return { 'error': str(err) }
+
+
+# ---------- Shell tool -------------------------------------------------------
+
+BUILTIN_SERVER = 'hans'
+SHELL_TOOL_NAME = 'run_shell'
+SHELL_TOOL_FUNCTION = f'{BUILTIN_SERVER}__{SHELL_TOOL_NAME}'
+SHELL_DEFAULT_TIMEOUT = 120
+SHELL_MAX_TIMEOUT = 600
+# bytes kept from the start and from the end of each output stream
+SHELL_OUTPUT_KEEP = 5000
+
+SHELL_TOOL = {
+  'server': BUILTIN_SERVER,
+  'name': SHELL_TOOL_NAME,
+  'description': f'Run a non-interactive bash command in the working directory and return its exit_code, stdout and stderr. '
+                 f'There is no stdin, so avoid commands that prompt or watch for changes. Use it for things like running tests or builds. '
+                 f'The user is asked to approve each new command. Pipes and && are allowed, but each part is approved separately. '
+                 f'Long output is shortened, keeping the start and end. Default timeout is {SHELL_DEFAULT_TIMEOUT} seconds.',
+  'input_schema': {
+    'type': 'object',
+    'properties': {
+      'command': { 'type': 'string', 'description': 'The bash command to run.' },
+      'timeout': { 'type': 'integer', 'description': f'Seconds before the command is killed (default {SHELL_DEFAULT_TIMEOUT}, max {SHELL_MAX_TIMEOUT}).' },
+    },
+    'required': ['command']
+  }
+}
+
+# tools provided by Hans itself, listed alongside the MCP tools
+BUILTIN_TOOLS = [SHELL_TOOL]
+
+# Commands that run another command (or a script) given as an argument, so the command's key says nothing about what will run
+SHELL_WRAPPERS = {
+  'sudo', 'su', 'doas', 'env', 'eval', 'exec', 'source', '.', 'xargs', 'nohup', 'timeout', 'nice', 'ionice', 'watch', 'time',
+  'command', 'builtin', 'setsid', 'stdbuf', 'strace', 'parallel', 'at', 'chroot', 'unshare', 'busybox',
+  'sh', 'bash', 'zsh', 'dash', 'ksh', 'fish', 'csh', 'tcsh',
+}
+SHELL_KEYWORDS = {'if', 'then', 'else', 'elif', 'fi', 'for', 'while', 'until', 'do', 'done', 'case', 'esac', 'function', 'select', '{', '}', '!', 'coproc'}
+FIND_UNSAFE_ARGS = {'-exec', '-execdir', '-ok', '-okdir', '-delete', '-fprint', '-fprint0', '-fprintf', '-fls'}
+
+# Tools whose first argument is a subcommand, mapped to the flags that take a value (so the value isn't mistaken for the subcommand)
+SUBCOMMAND_TOOLS = {
+  'git': {'-C', '--git-dir', '--work-tree', '--namespace', '--super-prefix'},
+  'npm': {'--prefix', '-w', '--workspace', '--userconfig', '--registry'},
+  'pnpm': {'-C', '--dir', '--filter', '-F', '--workspace-dir'},
+  'yarn': {'--cwd'},
+  'cargo': {'--manifest-path', '--target-dir', '-Z', '--config', '--color'},
+  'go': {'-C'},
+  'docker': {'-H', '--host', '-c', '--context', '--config', '-l', '--log-level'},
+  'podman': {'-H', '--host', '-c', '--context', '--config', '-l', '--log-level'},
+  'kubectl': {'-n', '--namespace', '--context', '--kubeconfig', '-s', '--server', '--cluster', '--user', '-v'},
+  'helm': {'-n', '--namespace', '--kube-context', '--kubeconfig'},
+  'terraform': set(),
+  'pip': set(), 'pip3': set(),
+  'uv': {'--directory', '--project', '-p', '--python', '--config-file'},
+  'poetry': {'-C', '--directory'},
+  'dotnet': set(),
+  'gh': {'-R', '--repo'},
+  'make': {'-C', '-f', '-I'},
+  'mvn': {'-pl', '-f', '-P', '-T', '-s'},
+  'gradle': {'-p', '-c', '--project-dir', '--settings-file'},
+  'bundle': set(),
+  'deno': set(),
+  'bun': set(),
+  'brew': set(), 'apt': set(), 'apt-get': set(), 'dnf': set(), 'yum': set(),
+}
+# Subcommands that run something else, so the next argument (script or package name) is part of the key too
+SHELL_RUNNERS = {
+  'npm': {'run', 'run-script', 'exec', 'x'},
+  'pnpm': {'run', 'exec', 'dlx', 'x'},
+  'yarn': {'run', 'exec', 'dlx'},
+  'uv': {'run'},
+  'poetry': {'run'},
+  'bundle': {'exec'},
+}
+# Commands that run a package given as the first argument
+SHELL_IMPLICIT_RUNNERS = {'npx', 'uvx', 'bunx', 'pnpx'}
+SHELL_RISKY_FLAGS = {'git': {'-c'}, 'npx': {'-c', '--call', '-p', '--package'}}
+SHELL_RISKY_SUBCOMMANDS = {'deno': {'eval'}}
+
+SHELL_INTERPRETER = re.compile(r'^(python[\d.]*|pypy[\d.]*|node|nodejs|ruby|perl|php|lua|tsx|ts-node)$')
+# letters which, in a single-dash flag cluster like -pe, mean the code is given inline
+SHELL_INLINE_CODE_FLAGS = {'python': 'c', 'pypy': 'c', 'node': 'epr', 'nodejs': 'epr', 'ruby': 'eE', 'perl': 'eE', 'php': 'r', 'lua': 'e', 'tsx': 'ep', 'ts-node': 'ep'}
+SHELL_INTERPRETER_VALUE_FLAGS = {'python': {'-W', '-X', '-Q'}, 'pypy': {'-W', '-X', '-Q'}}
+SHELL_SUBCOMMAND = re.compile(r'^[A-Za-z][\w:-]*$')
+SHELL_RUN_TARGET = re.compile(r'^[\w@./:+~-]+$')
+SHELL_ENV_ASSIGNMENT = re.compile(r'^[A-Za-z_]\w*=')
+
+class _ShellParser:
+  """Splits a shell command into simple commands, separated by pipes, && etc, and notes any constructs
+  where the real command can't be known from the text (substitutions, redirections, subshells...)."""
+
+  def __init__(self, command: str):
+    self.command = command
+    self.segments: list[dict] = []
+    self.risky: list[str] = []
+    self.cur: list[str] = []
+    self.in_word = False
+    self.redirect: str | None = None
+    self.seg = self._new_segment(0)
+
+  @staticmethod
+  def _new_segment(start: int) -> dict:
+    return {'words': [], 'redirects': [], 'start': start, 'end': start}
+
+  def _flag(self, reason: str):
+    if reason not in self.risky:
+      self.risky.append(reason)
+
+  def _end_word(self):
+    if not self.in_word:
+      return
+    text = ''.join(self.cur)
+    self.cur, self.in_word = [], False
+    if self.redirect:
+      self.seg['redirects'].append((self.redirect, text))
+      self.redirect = None
+    else:
+      self.seg['words'].append(text)
+
+  def _end_segment(self, op_start: int, op_len: int):
+    self._end_word()
+    self.seg['end'] = op_start
+    if self.seg['words'] or self.seg['redirects']:
+      self.segments.append(self.seg)
+    self.seg = self._new_segment(op_start + op_len)
+
+  def _dollar(self, i: int):
+    nxt = self.command[i + 1:i + 2]
+    if nxt == '(':
+      self._flag('command substitution')
+    elif nxt and not nxt.isspace():
+      self._flag('variable expansion')
+
+  def parse(self) -> tuple[list[dict], list[str]]:
+    cmd, n, i = self.command, len(self.command), 0
+    while i < n:
+      c = cmd[i]
+      nxt = cmd[i + 1:i + 2]
+      if c == '\\':
+        if nxt == '\n':
+          i += 2
+          continue
+        self.cur.append(nxt or '\\')
+        self.in_word = True
+        i += 2
+      elif c == "'":
+        j = cmd.find("'", i + 1)
+        if j < 0:
+          raise ValueError('unterminated single quote')
+        self.cur.append(cmd[i + 1:j])
+        self.in_word = True
+        i = j + 1
+      elif c == '"':
+        i = self._double_quoted(i + 1)
+      elif c == '`':
+        self._flag('command substitution')
+        self.cur.append(c)
+        self.in_word = True
+        i += 1
+      elif c == '$':
+        self._dollar(i)
+        self.cur.append(c)
+        self.in_word = True
+        i += 1
+      elif c in ' \t\r':
+        self._end_word()
+        i += 1
+      elif c == '#' and not self.in_word:
+        j = cmd.find('\n', i)
+        i = n if j < 0 else j
+      elif c == '\n' or c == ';':
+        self._end_segment(i, 1)
+        i += 1
+      elif c == '|':
+        length = 2 if nxt in ('|', '&') else 1
+        self._end_segment(i, length)
+        i += length
+      elif c == '&' and nxt == '&':
+        self._end_segment(i, 2)
+        i += 2
+      elif c == '&' and nxt != '>':
+        self._flag('background process')
+        self._end_segment(i, 1)
+        i += 1
+      elif c in '<>&':
+        i = self._redirection(i)
+      elif c in '()':
+        self._flag('subshell or grouping')
+        self._end_word()
+        i += 1
+      else:
+        self.cur.append(c)
+        self.in_word = True
+        i += 1
+    self._end_word()
+    if self.redirect:
+      raise ValueError('redirection has no target')
+    self._end_segment(n, 0)
+    return self.segments, self.risky
+
+  def _double_quoted(self, i: int) -> int:
+    cmd, n = self.command, len(self.command)
+    self.in_word = True
+    while True:
+      if i >= n:
+        raise ValueError('unterminated double quote')
+      d = cmd[i]
+      nxt = cmd[i + 1:i + 2]
+      if d == '"':
+        return i + 1
+      if d == '\\' and nxt:
+        if nxt in '"\\$`':
+          self.cur.append(nxt)
+          i += 2
+        elif nxt == '\n':
+          i += 2
+        else:
+          self.cur.append(d)
+          i += 1
+        continue
+      if d == '`':
+        self._flag('command substitution')
+      elif d == '$':
+        self._dollar(i)
+      self.cur.append(d)
+      i += 1
+
+  def _redirection(self, i: int) -> int:
+    cmd, n = self.command, len(self.command)
+    # a preceding file descriptor number, as in 2>&1, belongs to the operator
+    if self.in_word and ''.join(self.cur).isdigit():
+      self.cur, self.in_word = [], False
+    else:
+      self._end_word()
+    j = i + 1
+    while j < n and cmd[j] in '<>&|' and j - i < 3:
+      j += 1
+    op = cmd[i:j]
+    if op in ('<', '>') and cmd[j:j + 1] == '(':
+      self._flag('process substitution')
+      return j
+    if '<<' in op:
+      self._flag('here-document')
+    self.redirect = op
+    return j
+
+def _shell_key(words: list[str]) -> tuple[str | None, list[str]]:
+  """The permission key for a simple command, and reasons it is risky to remember a permission for it.
+  The key is the executable plus the subcommand or script that picks what it does, such as 'git status' or 'ls'."""
+  exe, args = words[0], words[1:]
+  name = os.path.basename(exe)
+  if SHELL_ENV_ASSIGNMENT.match(exe):
+    return None, ['sets an environment variable for the command']
+  if name in SHELL_WRAPPERS or exe in SHELL_KEYWORDS:
+    return exe, [f'{exe} runs other commands or shell code']
+  if '/' in exe:
+    return exe, []
+  if exe == 'find':
+    unsafe = [a for a in args if a in FIND_UNSAFE_ARGS]
+    return exe, [f'find {unsafe[0]} runs or changes things'] if unsafe else []
+  if exe in SUBCOMMAND_TOOLS:
+    return _subcommand_key(exe, args)
+  if exe in SHELL_IMPLICIT_RUNNERS:
+    return _runner_key(exe, args, set())
+  if SHELL_INTERPRETER.match(exe):
+    return _interpreter_key(exe, args)
+  return exe, []
+
+def _split_flags(args: list[str], value_flags: set[str]) -> list[str]:
+  """The arguments that aren't flags (or the values of flags), up to and including the first non-flag argument that follows."""
+  rest = []
+  i = 0
+  while i < len(args):
+    a = args[i]
+    if a == '--' or a.startswith('+'):
+      i += 1
+    elif a.startswith('-') and a != '-':
+      i += 2 if a in value_flags else 1
+    else:
+      rest = args[i:]
+      break
+  return rest
+
+def _subcommand_key(exe: str, args: list[str]) -> tuple[str | None, list[str]]:
+  value_flags = SUBCOMMAND_TOOLS[exe]
+  reasons = [f'{exe} {a} runs arbitrary code' for a in args if a in SHELL_RISKY_FLAGS.get(exe, ())]
+  rest = _split_flags(args, value_flags)
+  if not rest or not SHELL_SUBCOMMAND.match(rest[0]):
+    return exe, reasons + [f'could not identify the {exe} subcommand']
+  sub = rest[0]
+  if sub in SHELL_RISKY_SUBCOMMANDS.get(exe, ()):
+    reasons.append(f'{exe} {sub} runs arbitrary code')
+  if sub in SHELL_RUNNERS.get(exe, ()):
+    key, runner_reasons = _runner_key(f'{exe} {sub}', rest[1:], value_flags)
+    return key, reasons + runner_reasons
+  return f'{exe} {sub}', reasons
+
+def _runner_key(prefix: str, args: list[str], value_flags: set[str]) -> tuple[str | None, list[str]]:
+  """Key for a command that runs a script or package named by its first non-flag argument, like 'npm run test'."""
+  exe = prefix.split()[0]
+  reasons = [f'{exe} {a} runs arbitrary code' for a in args if a in SHELL_RISKY_FLAGS.get(exe, ())]
+  rest = _split_flags(args, value_flags | SHELL_RISKY_FLAGS.get(exe, set()))
+  if not rest:
+    return prefix, reasons
+  if not SHELL_RUN_TARGET.match(rest[0]):
+    return prefix, reasons + [f'could not identify what {prefix} runs']
+  return f'{prefix} {rest[0]}', reasons
+
+def _interpreter_key(exe: str, args: list[str]) -> tuple[str | None, list[str]]:
+  family = re.match(r'^[a-z-]+', exe).group(0)
+  inline = SHELL_INLINE_CODE_FLAGS.get(family, 'c')
+  value_flags = SHELL_INTERPRETER_VALUE_FLAGS.get(family, set())
+  i = 0
+  while i < len(args):
+    a = args[i]
+    if re.match(rf'^-[A-Za-z]*[{inline}]', a) or re.match(r'^--(eval|print|require|import|loader|experimental-loader)\b', a):
+      return exe, [f'{exe} is given inline code or modules to load']
+    if a == '-m' and family in ('python', 'pypy'):
+      if i + 1 >= len(args):
+        break
+      module = args[i + 1]
+      if module in SUBCOMMAND_TOOLS:
+        key, reasons = _subcommand_key(module, args[i + 2:])
+        return f'{exe} -m {key}', reasons
+      return f'{exe} -m {module}', []
+    if a in value_flags:
+      i += 2
+    elif a.startswith('-') and a != '-':
+      i += 1
+    else:
+      if SHELL_RUN_TARGET.match(a):
+        return f'{exe} {a}', []
+      break
+  return exe, [f'could not identify what {exe} runs']
+
+PATH_IGNORED = {'/dev/null', '/dev/stdin', '/dev/stdout', '/dev/stderr'}
+
+def _shell_outside_paths(words: list[str]) -> list[str]:
+  """Words that look like paths and resolve outside the working directory."""
+  found = []
+  for w in words:
+    if w.startswith('-'):
+      if '=' not in w:
+        continue
+      w = w.split('=', 1)[1]
+    if not w or '://' in w or w in PATH_IGNORED or '\n' in w:
+      continue
+    if (w.startswith(('/', '~')) or '..' in w.split('/')) and not _is_within_working_dir(w):
+      found.append(w)
+  return found
+
+def analyse_shell_command(command: str) -> tuple[list[dict], str | None]:
+  """Break a shell command into simple commands, each with its permission key, risks and paths outside the working dir.
+  Returns the list of these, or an error if the command can't be understood."""
+  try:
+    parsed, shell_risks = _ShellParser(command).parse()
+  except ValueError as err:
+    return [], f'Could not parse the command: {err}.'
+  if not parsed:
+    return [], 'The command is empty.'
+  segments = []
+  for seg in parsed:
+    words = seg['words']
+    key, risky = _shell_key(words) if words else (None, ['redirection without a command'])
+    targets = []
+    for op, target in seg['redirects']:
+      if '>' in op or op == '<>':
+        if not (target == '/dev/null' or (op.endswith('&') and (target.isdigit() or target == '-'))):
+          risky.append('output redirection')
+      if not (target.isdigit() or target == '-'):
+        targets.append(target)
+    outside = _shell_outside_paths(words + targets)
+    if words and words[0] == 'cd' and not [w for w in words[1:] if not w.startswith('-')]:
+      outside.append('~')
+    segments.append({ 'text': command[seg['start']:seg['end']].strip(), 'key': key,
+                      'risky': list(dict.fromkeys(risky)), 'outside': outside })
+  segments[0]['risky'] = list(dict.fromkeys(segments[0]['risky'] + shell_risks))
+  return segments, None
+
+def _shell_permission(key: str) -> str:
+  return f'shell({key})'
+
+def approve_shell_command(command: str, segments: list[dict]) -> str | None:
+  """Ask the user to approve a shell command, unless every part of it is already allowed.
+  Returns None if it can run, or a message saying why not. Permissions are remembered per key, so one allowed command
+  covers its variations, but each part of a chain needs its own. Risky commands and paths outside the working directory
+  are always prompted for, and can't be remembered."""
+  for seg in segments:
+    if seg['key'] and _shell_permission(seg['key']) in denied_tools:
+      return f"The user has denied permission to run '{seg['key']}' commands."
+  risky = any(seg['risky'] for seg in segments)
+  outside = any(seg['outside'] for seg in segments)
+  new_keys = list(dict.fromkeys(s['key'] for s in segments if s['key'] and _shell_permission(s['key']) not in allowed_tools))
+  if not (risky or outside or new_keys):
+    return None
+
+  print(f'{CYAN}Shell command requested:{COL_END}')
+  print(f'{YELLOW}{command}{COL_END}')
+  if len(segments) > 1 or risky or outside:
+    for seg in segments:
+      if seg['key'] and not seg['risky'] and not seg['outside'] and seg['key'] not in new_keys:
+        print(f"{DK_GREY}  allowed: {seg['text']}{COL_END}")
+      elif seg['key'] and not seg['risky'] and not seg['outside']:
+        print(f"{CYAN}  new: {seg['text']}  ({seg['key']}){COL_END}")
+      else:
+        print(f"{YELLOW}  needs approval: {seg['text']}{COL_END}")
+      for reason in seg['risky']:
+        print(f'{YELLOW}    risky: {reason}{COL_END}')
+      if seg['outside']:
+        print(f"{YELLOW}    outside the working directory ({working_dir}): {', '.join(seg['outside'])}{COL_END}")
+  if risky or outside:
+    options = '[y]es / [n]o'
+  elif len(new_keys) == 1:
+    options = '[y]es / [n]o / [a]llow always / [d]eny always'
+  else:
+    options = '[y]es / [n]o / [a]llow always (all new)'
+  while True:
+    try:
+      answer = input(f'{CYAN}Allow? {options}: {COL_END}').strip().lower()
+    except (EOFError, KeyboardInterrupt):
+      print()
+      break
+    if answer in ('y', 'yes'):
+      return None
+    if answer in ('n', 'no'):
+      break
+    if risky or outside:
+      continue
+    if answer in ('a', 'allow'):
+      for key in new_keys:
+        allowed_tools.add(_shell_permission(key))
+        denied_tools.discard(_shell_permission(key))
+      save_permissions()
+      return None
+    if answer in ('d', 'deny') and len(new_keys) == 1:
+      denied_tools.add(_shell_permission(new_keys[0]))
+      allowed_tools.discard(_shell_permission(new_keys[0]))
+      save_permissions()
+      break
+  return 'The user denied permission to run this command.'
+
+class _StreamCapture(threading.Thread):
+  """Reads a process output stream, keeping only the start and end so a runaway command can't fill memory."""
+  def __init__(self, stream):
+    super().__init__(daemon=True)
+    self.stream = stream
+    self.head = bytearray()
+    self.tail = bytearray()
+    self.total = 0
+
+  def run(self):
+    while True:
+      chunk = self.stream.read1(65536)
+      if not chunk:
+        return
+      self.total += len(chunk)
+      if len(self.head) < SHELL_OUTPUT_KEEP:
+        take = SHELL_OUTPUT_KEEP - len(self.head)
+        self.head += chunk[:take]
+        chunk = chunk[take:]
+      self.tail += chunk
+      if len(self.tail) > SHELL_OUTPUT_KEEP:
+        del self.tail[:len(self.tail) - SHELL_OUTPUT_KEEP]
+
+  def text(self) -> str:
+    omitted = self.total - len(self.head) - len(self.tail)
+    head = self.head.decode('utf-8', errors='replace')
+    tail = self.tail.decode('utf-8', errors='replace')
+    return f'{head}\n[... {omitted} bytes omitted ...]\n{tail}' if omitted > 0 else head + tail
+
+def _kill_process_group(proc: subprocess.Popen):
+  for sig in (signal.SIGTERM, signal.SIGKILL):
+    try:
+      os.killpg(proc.pid, sig)
+    except ProcessLookupError:
+      return
+    try:
+      proc.wait(timeout=2)
+      return
+    except subprocess.TimeoutExpired:
+      continue
+
+def run_shell(command: str, timeout: int) -> dict:
+  """Run a bash command in the working directory, returning its exit code and output."""
+  print(f'{DK_GREY}Running command, Ctrl-C to stop it.{COL_END}')
+  try:
+    proc = subprocess.Popen([shutil.which('bash') or '/bin/sh', '-c', command], cwd=working_dir, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+  except OSError as err:
+    return { 'error': f'Could not start the command: {err}' }
+  out, err = _StreamCapture(proc.stdout), _StreamCapture(proc.stderr)
+  out.start()
+  err.start()
+  problem = None
+  try:
+    proc.wait(timeout=timeout)
+  except subprocess.TimeoutExpired:
+    problem = f'The command timed out after {timeout} seconds and was killed.'
+  except KeyboardInterrupt:
+    problem = 'The user stopped the command.'
+  if problem:
+    _kill_process_group(proc)
+  out.join(timeout=2)
+  err.join(timeout=2)
+  result = { 'exit_code': proc.returncode, 'stdout': out.text(), 'stderr': err.text() }
+  if problem:
+    result['error'] = problem
+    print(f'{YELLOW}{problem}{COL_END}')
+  else:
+    print(f'{DK_GREY}Exit code {proc.returncode}{COL_END}')
+  return result
+
+# shell commands attempted since the last answer, so a note of them can replace the tool calls that get pruned from the history
+shell_runs: list[tuple[str, str]] = []
+SHELL_RECORD_COMMAND_LIMIT = 500
+
+def shell_record() -> str:
+  """Create a record of the shell commands attempted for an answer and how they ended, so the model knows what it did in earlier turns."""
+  if not shell_runs:
+    return ''
+  lines = []
+  for command, outcome in shell_runs:
+    if len(command) > SHELL_RECORD_COMMAND_LIMIT:
+      command = command[:SHELL_RECORD_COMMAND_LIMIT] + ' ... [truncated]'
+    lines += [command, f'# {outcome}']
+  return '[Shell commands run for this answer (outputs not kept):]\n```bash\n' + '\n'.join(lines) + '\n```\n\n'
+
+def run_shell_tool(tool_args: dict) -> dict:
+  """The built-in shell tool: validate the arguments, get the user's approval, then run the command."""
+  command = tool_args.get('command')
+  if not isinstance(command, str) or not command.strip():
+    return { 'error': "Missing required argument 'command': a non-empty string." }
+  timeout = tool_args.get('timeout', SHELL_DEFAULT_TIMEOUT)
+  if isinstance(timeout, bool) or not isinstance(timeout, int) or not 1 <= timeout <= SHELL_MAX_TIMEOUT:
+    return { 'error': f"'timeout' must be a whole number of seconds from 1 to {SHELL_MAX_TIMEOUT}." }
+  segments, err = analyse_shell_command(command)
+  if err:
+    return { 'error': err }
+  denied = approve_shell_command(command, segments)
+  if denied:
+    shell_runs.append((command, 'not run: the user denied permission'))
+    return { 'error': denied }
+  result = run_shell(command, timeout)
+  shell_runs.append((command, result['error'] if 'error' in result else f"exit code {result['exit_code']}"))
+  return result
 
 
 # ---------- Code mode --------------------------------------------------------
@@ -587,8 +1149,9 @@ def run_in_monty(code: str, inputs: dict, external_functions: dict) -> dict:
 def _tool_catalog() -> list[dict]:
   with _mcp_tools_lock:
     discovered = list(mcp_tools)
-  return [{ 'server': server_name, 'name': tool.name, 'description': tool.description or '', 'input_schema': tool.input_schema }
-          for server_name, tool in discovered]
+  builtin = [dict(tool) for tool in BUILTIN_TOOLS]
+  return builtin + [{ 'server': server_name, 'name': tool.name, 'description': tool.description or '', 'input_schema': tool.input_schema }
+                    for server_name, tool in discovered]
 
 def _call_tool_from_sandbox(server: str, tool: str, args: dict | None = None) -> dict:
   """The call_tool function exposed to sandboxed code. Each call goes through run_tool, so the user approves it as usual."""
@@ -607,10 +1170,7 @@ def run_codemode_tool(name: str, args: dict) -> tuple[dict, bool]:
     return { 'error': "Missing required argument 'code': a non-empty string of Python code." }, True
   if name == 'search':
     print(f'{DK_GREY}Searching tools{COL_END}')
-    catalog = _tool_catalog()
-    if not catalog:
-      return { 'error': 'No tools are available, as the MCP servers are still connecting or failed to connect. Try again shortly.' }, False
-    return run_in_monty(code, { 'tools': catalog }, {}), False
+    return run_in_monty(code, { 'tools': _tool_catalog() }, {}), False
   code_block = "\n".join("| " + line for line in code.splitlines())
   print(f'{DK_GREY}Running sandbox code:\n{code_block}{COL_END}')
   return run_in_monty(code, {}, { 'call_tool': _call_tool_from_sandbox }), False
@@ -648,12 +1208,6 @@ def codemode_record(messages: list[dict]) -> str:
   if not blocks:
     return ''
   return '[Code run with execute_code for this answer (outputs not kept):]\n' + '\n'.join(blocks) + '\n\n'
-
-def check_codemode_available() -> bool:
-  if not mcp_server_config:
-    print(f'{YELLOW}Code mode is only useful with MCP servers, and none are configured. Continuing without code mode.{COL_END}')
-    return False
-  return True
 
 
 # ---------- LLM interface ----------------------------------------------------
@@ -1269,18 +1823,25 @@ class Chat:
     main_clause = "You are a helpful assistant called Hans. Please answer questions briefly and professionally, without asking follow up questions. Format all responses using markdown. Don't use markdown tables with more than 4 columns."
     stop_clause = f" You must finish each answer with a '{STOP_CHAR}' stop character."
     prompt = main_clause + (stop_clause if self.model['stop_char'] else '')
+    if not self.model['tools']:
+      return { 'role': 'system', 'content': prompt }
     if codemode:
-      prompt += (f"You are in Code Mode. You have two tools: search and execute_code. To do anything, write Python code. "
+      prompt += (f" You are in Code Mode. You have two tools: search and execute_code. To do anything, write Python code. "
                  f"The code runs in a sandbox that supports a subset of Python (no third-party libraries, limited standard library, no file or network access). "
                  f"First use search to find the tools you need and their input schemas, then use execute_code, "
                  f"which provides call_tool(server, tool, args) to call them. Do several tool calls in one script, using loops and try/except, "
                  f"and return only what is needed. Use print() for output; the last expression is also returned. "
                  f"Once you have answered, tool calls and their outputs are removed from the conversation to save space. "
-                 f"A note is added in their place with the code you ran successfully. "
+                 f"A note is added in their place with the code you ran successfully, and any shell commands that were run. "
                  f"To get the data again, or to act on it, call the tools again. "
-                 f"The available MCP servers are: {', '.join(mcp_server_config)}.")
-    if mcp_tools:
-      prompt += f" The current working directory is {working_dir}. The user will be asked to confirm any tool calls that go outside the working directory."
+                 f"The available servers are: {', '.join([BUILTIN_SERVER] + list(mcp_server_config))}. "
+                 f"To run a shell command such as a build or test, use call_tool('{BUILTIN_SERVER}', '{SHELL_TOOL_NAME}', {{'command': ...}}), which returns exit_code, stdout and stderr.")
+    else:
+      prompt += (f" You can run non-interactive shell commands, such as builds and tests, using the {SHELL_TOOL_FUNCTION} tool."
+                 f" Once you have answered, tool calls and their outputs are removed from the conversation to save space."
+                 f" A note is added in their place listing the shell commands that were run and how they ended."
+                 f" Run a command again if you need its output.")
+    prompt += f" The current working directory is {working_dir}. The user will be asked to confirm any tool calls that go outside the working directory, and any new shell commands."
 
     return {
       'role': 'system',
@@ -1300,8 +1861,8 @@ class Chat:
 
     # tracks the conversation message index where tool_calls started, so tool calls can be pruned afterwards
     tool_call_start = None
-    # in code mode, keep a record of the executed code so it can be included with the final answer
-    codemode_executed_code = ''
+    # a record of the pruned tool calls (executed code in code mode, and shell commands) that is included with the final answer
+    tool_note = ''
 
     # limits consecutive turns with tool call errors, so a model can't loop forever
     bad_tool_calls = 0
@@ -1370,6 +1931,7 @@ class Chat:
           print(f'{RED}Too many invalid tool calls, giving up.{COL_END}')
           self.conversation = self.conversation[:tool_call_start]
           tool_call_start = None
+          shell_runs.clear()
           bad_tool_calls = 0
           self._end_turn()
           if one_shot:
@@ -1384,17 +1946,19 @@ class Chat:
       if tool_call_start is not None:
         # we can now prune the tool_calls and tool results to save tokens.
         # for codemode we condense multiple tool calls down to a record containing the executed code so the model knows what it did.
-        codemode_executed_code = codemode_record(self.conversation[tool_call_start:]) if codemode else ''
+        # shell commands are also recorded, as their effects persist and the model needs to know they were run.
+        tool_note = (codemode_record(self.conversation[tool_call_start:]) if codemode else '') + shell_record()
+        shell_runs.clear()
         self.conversation = self.conversation[:tool_call_start]
         tool_call_start = None
       
       if answer is None:
         answer = ''
 
-      if codemode_executed_code and answer.strip():
-        # in code mode, prepend the answer with the code that produced it
-        answer = codemode_executed_code + answer
-      codemode_executed_code = ''
+      if tool_note and answer.strip():
+        # prepend the answer with the note of what was run to produce it
+        answer = tool_note + answer
+      tool_note = ''
 
       if not answer.strip():
         # no answer and no tool calls, so there is nothing to add to the conversation
@@ -1593,7 +2157,7 @@ try:
       sys.exit(1)
     load_mcp_config()
     load_permissions()
-    codemode = args.codemode and check_codemode_available()
+    codemode = args.codemode
     connect_mcp_servers()
     chat = Chat(model)
     chat.start(prompt, args.quick)
