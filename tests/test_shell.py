@@ -1,11 +1,11 @@
 import json
 
 import hans
-from core import state
+from core import permissions, shell, state
 
 
 def run(command, **extra):
-  return hans.run_shell_tool({ 'command': command, **extra })
+  return shell.run_shell_tool({ 'command': command, **extra })
 
 
 def test_run_shell_captures_output_and_exit_code(answers):
@@ -43,13 +43,13 @@ def test_long_output_keeps_head_and_tail(answers):
 
 
 def test_invalid_arguments():
-  assert 'error' in hans.run_shell_tool({})
-  assert 'error' in hans.run_shell_tool({ 'command': '  ' })
-  assert 'error' in hans.run_shell_tool({ 'command': 'ls', 'timeout': 99999 })
+  assert 'error' in shell.run_shell_tool({})
+  assert 'error' in shell.run_shell_tool({ 'command': '  ' })
+  assert 'error' in shell.run_shell_tool({ 'command': 'ls', 'timeout': 99999 })
 
 
 def test_unparseable_command_is_returned_to_model():
-  assert 'Could not parse' in hans.run_shell_tool({ 'command': "echo 'x" })['error']
+  assert 'Could not parse' in shell.run_shell_tool({ 'command': "echo 'x" })['error']
 
 
 def test_allow_always_is_persisted_and_covers_variations(answers, settings_file):
@@ -70,7 +70,7 @@ def test_deny_always_refuses_without_prompting(answers, settings_file):
 
 
 def test_each_part_of_a_chain_needs_permission(answers):
-  hans.allowed_tools.add('shell(echo)')
+  permissions.allowed_tools.add('shell(echo)')
   prompts = answers('y')
   result = run('echo a && pwd')
   assert result['exit_code'] == 0
@@ -78,7 +78,7 @@ def test_each_part_of_a_chain_needs_permission(answers):
 
 
 def test_risky_command_always_prompts_and_cannot_be_remembered(answers):
-  hans.allowed_tools.add('shell(echo)')
+  permissions.allowed_tools.add('shell(echo)')
   prompts = answers('y', 'y')
   run('echo $(echo hi)')
   run('echo $(echo hi)')
@@ -97,7 +97,7 @@ def test_shell_record_lists_outcomes(answers):
   answers('y', 'n')
   run('exit 2')
   run('echo skipped')
-  note = hans.shell_record()
+  note = shell.shell_record()
   assert note.startswith('[Shell commands run for this answer')
   assert 'exit 2\n# exit code 2' in note
   assert 'echo skipped\n# not run: the user denied permission' in note

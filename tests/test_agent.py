@@ -1,7 +1,7 @@
 import json
 
 import hans
-from core import llm, state
+from core import llm, shell, state
 
 class EndOfScript(Exception):
   pass
@@ -62,7 +62,7 @@ def test_shell_call_is_pruned_and_recorded(monkeypatch, answers):
   assert note_and_answer.endswith('Tests failed.')
   # and the note is part of what the model sees on the next turn
   assert 'exit code 2' in sent[2][2]['content']
-  assert hans.shell_runs == []
+  assert shell.shell_runs == []
 
 
 def test_codemode_script_that_errors_after_a_command_still_records_it(monkeypatch, answers):

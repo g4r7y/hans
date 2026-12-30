@@ -1,663 +1,23 @@
 #!/usr/bin/env python3
-import threading
 import inspect
 import os
-import shutil
-import signal
-import subprocess
 import sys
 import json
 import argparse
-import asyncio
-from contextlib import asynccontextmanager
 from prompt_toolkit import PromptSession, ANSI
 from prompt_toolkit.patch_stdout import patch_stdout
-from mcp import ClientSession
-from mcp.client.streamable_http import streamable_http_client
-from mcp.client.stdio import stdio_client, StdioServerParameters
-from mcp.types import Tool, Root, ListRootsResult
-from pathlib import Path
-from pydantic_monty import Monty, CollectString, MontyError
-from core import config, state, providers, llm
+from core import config, state, providers, codemode, llm, mcp_client, permissions, shell, tools
 from core.render import render_markdown, StreamPrinter
-from core.shell_analysis import analyse_shell_command
 from core.usage import new_usage, sum_usage
-from core.ui import (STOP_CHAR, WHITE, GREEN, BR_GREEN, YELLOW, BR_YELLOW, CYAN, BR_CYAN, RED, DK_GREY, COL_END)
+from core.ui import (STOP_CHAR, WHITE, GREEN, BR_GREEN, YELLOW, BR_YELLOW, BR_CYAN, RED, DK_GREY, COL_END)
 
 # when size of conversation exceeds this threshold the conversation will be compacted to reduce token usage
 AUTO_COMPACT_THRESHOLD = 25
 
 
-# MCP server config, read from mcp.json file at startup
-mcp_server_config: dict = {}
-
-# tools fetched from MCP servers at startup: a flat list of (server_name, tool) tuples
-mcp_tools: list[tuple[str, Tool]] = []
-
-_mcp_tools_lock = threading.Lock()
-
-# ---------- MCP tools---------------------------------------------------------
-
-def _resolve_mcp_config(server_config: dict) -> dict:
-  """Return a copy of a mcp server config with the ${cwd} placeholder replaced by the working directory."""
-  def sub(value):
-    return value.replace(config.CWD_PLACEHOLDER, state.working_dir) if isinstance(value, str) else value
-  resolved = dict(server_config)
-  for key in ('command', 'cwd', 'url'):
-    if key in resolved:
-      resolved[key] = sub(resolved[key])
-  if 'args' in resolved:
-    resolved['args'] = [sub(a) for a in resolved['args']]
-  if resolved.get('env'):
-    resolved['env'] = {k: sub(v) for k, v in resolved['env'].items()}
-  return resolved
-
-async def _list_mcp_roots(context) -> ListRootsResult:
-  """For MCP servers that understand roots, tell server that the working dir is the root."""
-  return ListRootsResult(roots=[Root(uri=Path(state.working_dir).as_uri(), name=os.path.basename(state.working_dir) or state.working_dir)])
-
-
-@asynccontextmanager
-async def _mcp_session(config: dict):
-  config = _resolve_mcp_config(config)
-  # determine the type of transport from the server's config
-  if config.get('command'):
-    transport = 'stdio' 
-  elif config.get('url'):
-    transport = 'http'
-  else:
-    transport = None
-
-  # open a connection to the MCP server and yield an initialized session
-  if transport == 'stdio':
-    params = StdioServerParameters(command=config['command'], args=config.get('args', []), env=config.get('env'), cwd=config.get('cwd'))
-    with open(os.devnull, 'w') as devnull:
-      async with stdio_client(params, errlog=devnull) as (read_stream, write_stream):
-        async with ClientSession(read_stream, write_stream, list_roots_callback=_list_mcp_roots) as session:
-          await session.initialize()
-          yield session
-
-  elif transport == 'http':
-    async with streamable_http_client(config['url']) as (read_stream, write_stream):
-      async with ClientSession(read_stream, write_stream, list_roots_callback=_list_mcp_roots) as session:
-        await session.initialize()
-        yield session
-
-  else:
-    raise ValueError(f"invalid MCP server config")
-
-async def _fetch_mcp_tools(config: dict) -> list:
-  async with _mcp_session(config) as session:
-    result = await session.list_tools()
-    return result.tools
-
-async def _call_mcp_tool(config: dict, tool_function: str, tool_args: dict) -> dict:
-  async with _mcp_session(config) as session:
-    result = await session.call_tool(tool_function, tool_args)
-    if result.structured_content is not None:
-      return result.structured_content
-    # if no structured content fall back to concatenating any text content blocks
-    text = ''.join(block.text for block in result.content if block.type == 'text')
-    return { 'result': text }
-
-def _connect_mcp_server(server_name, config):        
-    # Show connecting message
-    print(f'{DK_GREY}Connecting to MCP server: {server_name}...{COL_END}')
-    try:
-        tools = asyncio.run(_fetch_mcp_tools(config))
-        with _mcp_tools_lock:
-            for tool in tools:
-                mcp_tools.append((server_name, tool))
-        print(f'{DK_GREY}Connected to MCP server: {server_name} \u2714{COL_END}')
-    except Exception as err:
-        print(f'{RED}Failed to connect to MCP server {server_name}: {err}{COL_END}')
-
-
-def connect_mcp_servers():
-    global mcp_tools
-    mcp_tools = []
-    if not mcp_server_config:
-        return
-    threads = []
-    for server_name, cfg in mcp_server_config.items():
-        t = threading.Thread(target=_connect_mcp_server, args=(server_name, cfg), daemon=True)
-        t.start()
-        threads.append(t)
-    # Do not join; return immediately
-
-def _validate_mpc_server_config(config) -> str | None:
-  if not isinstance(config, dict):
-    return "entry must be an object"
-
-  has_command = bool(config.get('command'))
-  has_url = bool(config.get('url'))
-
-  if not has_command and not has_url:
-    return "must have either 'command' (stdio) or 'url' (http)"
-
-  if has_command:
-    if not isinstance(config['command'], str):
-      return "'command' must be a string"
-    if 'args' in config and not isinstance(config['args'], list):
-      return "'args' must be a list"
-    if 'env' in config and not isinstance(config['env'], dict):
-      return "'env' must be an object"
-    if 'cwd' in config and not isinstance(config['cwd'], str):
-      return "'cwd' must be a string"
-
-  if has_url and not isinstance(config['url'], str):
-    return "'url' must be a string"
-
-  return None
-
-def load_mcp_config() -> dict:
-  """Read the mcp servers config from json file."""
-  global mcp_server_config
-  # default to no mcp servers if file not found or other error in config
-  mcp_server_config = {}
-
-  path = config.mcp_path()
-  try:
-    with open(path, 'r') as f:
-      mcp_config = json.load(f)
-  except FileNotFoundError:
-    pass
-  except json.JSONDecodeError:
-    print(f'{RED}MCP server config file: {path} does not contain valid JSON. MCP servers will not be used.{COL_END}')
-  else:
-    servers = mcp_config.get('mcpServers') or {}
-    for server_name, server_cfg in servers.items():
-      err = _validate_mpc_server_config(server_cfg)
-      if server_name == BUILTIN_SERVER:
-        err = f"'{BUILTIN_SERVER}' is reserved for Hans's built-in tools"
-      if err:
-        print(f'{RED}Invalid MCP server config for {server_name}: {err}. MCP server will not be used.{COL_END}')
-      else:
-        mcp_server_config[server_name] = server_cfg
-
-SEARCH_TOOL = {
-  'type': 'function',
-  'function': {
-    'name': 'search',
-    'description': "Find available tools."
-                   "Runs Python code that filters the list variable `tools`, and returns the last expression and anything printed. "
-                   "Each item of `tools` is a dict with keys 'server', 'name', 'description' and 'input_schema' (a JSON schema). "
-                   "Example: [t['name'] for t in tools if t['server'] == 'git']. "
-                   "Use to get tools and their args before calling execute_code. "
-                   "Keep output small by returning only the fields you need.",
-    'parameters': {
-      'type': 'object',
-      'properties': { 'code': { 'type': 'string', 'description': 'Python code that filters `tools`.' } },
-      'required': ['code']
-    }
-  }
-}
-
-EXECUTE_CODE_TOOL = {
-  'type': 'function',
-  'function': {
-    'name': 'execute_code',
-    'description': "Run Python code in a sandbox to do work using tools. The function `call_tool(server, tool, args)` calls a tool and returns its result as a dict, "
-                   "or a dict with an 'error' key if the call failed or the user denied it. Use print() for output; the last expression is returned as the result. "
-                   "Chain several tool calls in one script and process results in code, so that only the final answer is returned. "
-                   "Only a subset of Python is available: no third-party libraries, no file or network access except through call_tool.",
-    'parameters': {
-      'type': 'object',
-      'properties': { 'code': { 'type': 'string', 'description': 'Python code to run.' } },
-      'required': ['code']
-    }
-  }
-}
-
-CODEMODE_TOOL_NAMES = {'search', 'execute_code'}
-
 def get_tools() -> list[dict]:
-  """Return the tools discovered from the connected MCP servers, converted to
-  the OpenAI-compatible function-calling schema. 
-  In code mode, return just the search and execute_code tools.
-  """
-  if state.codemode:
-    return [SEARCH_TOOL, EXECUTE_CODE_TOOL]
-  tools = []
-  for tool in BUILTIN_TOOLS:
-    tools.append({
-      'type': 'function',
-      'function': {
-        'name': f"{tool['server']}__{tool['name']}",
-        'description': tool['description'],
-        'parameters': tool['input_schema']
-      }
-    })
-  for server_name, tool in mcp_tools:
-    tools.append({
-      'type': 'function',
-      'function': {
-        'name': f'{server_name}__{tool.name}',
-        'description': tool.description or '',
-        'parameters': tool.input_schema
-      }
-    })
-  return tools
-
-
-# tool permissions remembered across sessions, keyed by '<server>__<tool>'
-allowed_tools: set[str] = set()
-denied_tools: set[str] = set()
-
-def load_permissions():
-  """Read tool permissions from the settings file."""
-  allowed_tools.clear()
-  denied_tools.clear()
-  path = config.settings_path()
-  try:
-    with open(path, 'r') as f:
-      settings = json.load(f)
-    permissions = settings.get('permissions', {})
-    if not isinstance(permissions, dict):
-      raise ValueError("'permissions' must be an object")
-    for key, target in (('allow', allowed_tools), ('deny', denied_tools)):
-      names = permissions.get(key, [])
-      if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
-        raise ValueError(f"'permissions.{key}' must be a list of tool names")
-      target.update(names)
-  except FileNotFoundError:
-    pass
-  except (json.JSONDecodeError, ValueError, AttributeError) as err:
-    allowed_tools.clear()
-    denied_tools.clear()
-    print(f'{RED}Settings file: {path} is invalid ({err}). Saved tool permissions will not be used.{COL_END}')
-
-def save_permissions():
-  """Write tool permissions to the settings file."""
-  path = config.settings_path()
-  tmp_path = f'{path}.tmp'
-  try:
-    settings = {}
-    try:
-      with open(path, 'r') as f:
-        settings = json.load(f)
-    except FileNotFoundError:
-      pass
-    if not isinstance(settings, dict) or not isinstance(settings.get('permissions', {}), dict):
-      raise ValueError('existing file has an unexpected structure, so it was not overwritten')
-    settings['permissions'] = { **settings.get('permissions', {}), 'allow': sorted(allowed_tools), 'deny': sorted(denied_tools) }
-    with open(tmp_path, 'w') as f:
-      json.dump(settings, f, indent=2)
-      f.write('\n')
-    os.replace(tmp_path, path)
-  except (OSError, ValueError) as err:
-    print(f'{YELLOW}Could not save tool permissions to {path}: {err}{COL_END}')
-
-PATH_ARG_KEYS = {
-  'path', 'paths', 'file', 'files', 'file_path', 'filepath', 'relative_path', 'directory', 'dir', 'folder',
-  'cwd', 'root', 'repo_path', 'repository', 'repo', 'source', 'destination', 'target', 'project', 'project_path',
-}
-
-def _paths_outside_working_dir(tool_args, key: str = '') -> list[str]:
-  """Find any tool arguments that look like paths and resolve outside the working dir."""
-  found = []
-  if isinstance(tool_args, dict):
-    # recursively check all items in dict
-    for k, v in tool_args.items():
-      found += _paths_outside_working_dir(v, str(k).lower())
-  elif isinstance(tool_args, list):
-    # recursively check all list items
-    for v in tool_args:
-      found += _paths_outside_working_dir(v, key)
-  elif isinstance(tool_args, str) and tool_args and '://' not in tool_args:
-    # got to a string, so check if it is an outside path
-    looks_like_path = key in PATH_ARG_KEYS or os.path.isabs(tool_args) or tool_args.startswith('~')
-    if looks_like_path and '\n' not in tool_args and not state.is_within_working_dir(tool_args):
-      found.append(tool_args)
-  return found
-
-def approve_tool_call(tool_function: str, tool_args: dict) -> bool:
-  """Ask the user to approve a tool call, remembering 'always' answers for the session.
-  Calls with paths outside the working directory are always prompted for, and can't be remembered."""
-  if tool_function in denied_tools:
-    return False
-  outside = _paths_outside_working_dir(tool_args)
-  if tool_function in allowed_tools and not outside:
-    return True
-  print(f"{CYAN}Tool call requested: {tool_function.replace('__', ' ')}{COL_END}")
-  print(f"{YELLOW}{json.dumps(tool_args, indent=2, ensure_ascii=False)}{COL_END}")
-  if outside:
-    print(f"{YELLOW}Warning: outside the working directory ({state.working_dir}): {', '.join(outside)}{COL_END}")
-    options = '[y]es / [n]o'
-  else:
-    options = '[y]es / [n]o / [a]llow always / [d]eny always'
-  while True:
-    try:
-      answer = input(f"{CYAN}Allow? {options}: {COL_END}").strip().lower()
-    except (EOFError, KeyboardInterrupt):
-      print()
-      return False
-    if answer in ('y', 'yes'):
-      return True
-    if answer in ('n', 'no'):
-      return False
-    if outside:
-      continue
-    if answer in ('a', 'allow'):
-      allowed_tools.add(tool_function)
-      denied_tools.discard(tool_function)
-      save_permissions()
-      return True
-    if answer in ('d', 'deny'):
-      denied_tools.add(tool_function)
-      allowed_tools.discard(tool_function)
-      save_permissions()
-      return False
-
-
-def run_tool(tool_function, tool_args) -> dict:
-  """Call the tool on the connected MCP server and return its result, if the user approves."""
-  if tool_function == SHELL_TOOL_FUNCTION:
-    return run_shell_tool(tool_args)
-  if not approve_tool_call(tool_function, tool_args):
-    return { 'error': 'The user denied permission to run this tool call.' }
-  try:
-    server_name, function_name = tool_function.split('__',1)
-    return asyncio.run(_call_mcp_tool(mcp_server_config[server_name], function_name, tool_args))
-  except Exception as err:
-    print(RED + f'Failed to call MCP tool {tool_function}: {err}' + COL_END)
-    return { 'error': str(err) }
-
-
-# ---------- Shell tool -------------------------------------------------------
-
-BUILTIN_SERVER = 'hans'
-SHELL_TOOL_NAME = 'run_shell'
-SHELL_TOOL_FUNCTION = f'{BUILTIN_SERVER}__{SHELL_TOOL_NAME}'
-SHELL_DEFAULT_TIMEOUT = 120
-SHELL_MAX_TIMEOUT = 600
-# bytes kept from the start and from the end of each output stream
-SHELL_OUTPUT_KEEP = 5000
-
-SHELL_TOOL = {
-  'server': BUILTIN_SERVER,
-  'name': SHELL_TOOL_NAME,
-  'description': f'Run a non-interactive bash command in the working directory and return its exit_code, stdout and stderr. '
-                 f'There is no stdin, so avoid commands that prompt or watch for changes. Use it for things like running tests or builds. '
-                 f'The user is asked to approve each new command. Pipes and && are allowed, but each part is approved separately. '
-                 f'Long output is shortened, keeping the start and end. Default timeout is {SHELL_DEFAULT_TIMEOUT} seconds.',
-  'input_schema': {
-    'type': 'object',
-    'properties': {
-      'command': { 'type': 'string', 'description': 'The bash command to run.' },
-      'timeout': { 'type': 'integer', 'description': f'Seconds before the command is killed (default {SHELL_DEFAULT_TIMEOUT}, max {SHELL_MAX_TIMEOUT}).' },
-    },
-    'required': ['command']
-  }
-}
-
-# tools provided by Hans itself, listed alongside the MCP tools
-BUILTIN_TOOLS = [SHELL_TOOL]
-
-def _shell_permission(key: str) -> str:
-  return f'shell({key})'
-
-def approve_shell_command(command: str, segments: list[dict]) -> str | None:
-  """Ask the user to approve a shell command, unless every part of it is already allowed.
-  Returns None if it can run, or a message saying why not. Permissions are remembered per key, so one allowed command
-  covers its variations, but each part of a chain needs its own. Risky commands and paths outside the working directory
-  are always prompted for, and can't be remembered."""
-  for seg in segments:
-    if seg['key'] and _shell_permission(seg['key']) in denied_tools:
-      return f"The user has denied permission to run '{seg['key']}' commands."
-  risky = any(seg['risky'] for seg in segments)
-  outside = any(seg['outside'] for seg in segments)
-  new_keys = list(dict.fromkeys(s['key'] for s in segments if s['key'] and _shell_permission(s['key']) not in allowed_tools))
-  if not (risky or outside or new_keys):
-    return None
-
-  print(f'{CYAN}Shell command requested:{COL_END}')
-  print(f'{YELLOW}{command}{COL_END}')
-  if len(segments) > 1 or risky or outside:
-    for seg in segments:
-      if seg['key'] and not seg['risky'] and not seg['outside'] and seg['key'] not in new_keys:
-        print(f"{DK_GREY}  allowed: {seg['text']}{COL_END}")
-      elif seg['key'] and not seg['risky'] and not seg['outside']:
-        print(f"{CYAN}  new: {seg['text']}  ({seg['key']}){COL_END}")
-      else:
-        print(f"{YELLOW}  needs approval: {seg['text']}{COL_END}")
-      for reason in seg['risky']:
-        print(f'{YELLOW}    risky: {reason}{COL_END}')
-      if seg['outside']:
-        print(f"{YELLOW}    outside the working directory ({state.working_dir}): {', '.join(seg['outside'])}{COL_END}")
-  if risky or outside:
-    options = '[y]es / [n]o'
-  elif len(new_keys) == 1:
-    options = '[y]es / [n]o / [a]llow always / [d]eny always'
-  else:
-    options = '[y]es / [n]o / [a]llow always (all new)'
-  while True:
-    try:
-      answer = input(f'{CYAN}Allow? {options}: {COL_END}').strip().lower()
-    except (EOFError, KeyboardInterrupt):
-      print()
-      break
-    if answer in ('y', 'yes'):
-      return None
-    if answer in ('n', 'no'):
-      break
-    if risky or outside:
-      continue
-    if answer in ('a', 'allow'):
-      for key in new_keys:
-        allowed_tools.add(_shell_permission(key))
-        denied_tools.discard(_shell_permission(key))
-      save_permissions()
-      return None
-    if answer in ('d', 'deny') and len(new_keys) == 1:
-      denied_tools.add(_shell_permission(new_keys[0]))
-      allowed_tools.discard(_shell_permission(new_keys[0]))
-      save_permissions()
-      break
-  return 'The user denied permission to run this command.'
-
-class _StreamCapture(threading.Thread):
-  """Reads a process output stream, keeping only the start and end so a runaway command can't fill memory."""
-  def __init__(self, stream):
-    super().__init__(daemon=True)
-    self.stream = stream
-    self.head = bytearray()
-    self.tail = bytearray()
-    self.total = 0
-
-  def run(self):
-    while True:
-      chunk = self.stream.read1(65536)
-      if not chunk:
-        return
-      self.total += len(chunk)
-      if len(self.head) < SHELL_OUTPUT_KEEP:
-        take = SHELL_OUTPUT_KEEP - len(self.head)
-        self.head += chunk[:take]
-        chunk = chunk[take:]
-      self.tail += chunk
-      if len(self.tail) > SHELL_OUTPUT_KEEP:
-        del self.tail[:len(self.tail) - SHELL_OUTPUT_KEEP]
-
-  def text(self) -> str:
-    omitted = self.total - len(self.head) - len(self.tail)
-    head = self.head.decode('utf-8', errors='replace')
-    tail = self.tail.decode('utf-8', errors='replace')
-    return f'{head}\n[... {omitted} bytes omitted ...]\n{tail}' if omitted > 0 else head + tail
-
-def _kill_process_group(proc: subprocess.Popen):
-  for sig in (signal.SIGTERM, signal.SIGKILL):
-    try:
-      os.killpg(proc.pid, sig)
-    except ProcessLookupError:
-      return
-    try:
-      proc.wait(timeout=2)
-      return
-    except subprocess.TimeoutExpired:
-      continue
-
-def run_shell(command: str, timeout: int) -> dict:
-  """Run a bash command in the working directory, returning its exit code and output."""
-  print(f'{DK_GREY}Running command, Ctrl-C to stop it.{COL_END}')
-  try:
-    proc = subprocess.Popen([shutil.which('bash') or '/bin/sh', '-c', command], cwd=state.working_dir, stdin=subprocess.DEVNULL,
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
-  except OSError as err:
-    return { 'error': f'Could not start the command: {err}' }
-  out, err = _StreamCapture(proc.stdout), _StreamCapture(proc.stderr)
-  out.start()
-  err.start()
-  problem = None
-  try:
-    proc.wait(timeout=timeout)
-  except subprocess.TimeoutExpired:
-    problem = f'The command timed out after {timeout} seconds and was killed.'
-  except KeyboardInterrupt:
-    problem = 'The user stopped the command.'
-  if problem:
-    _kill_process_group(proc)
-  out.join(timeout=2)
-  err.join(timeout=2)
-  result = { 'exit_code': proc.returncode, 'stdout': out.text(), 'stderr': err.text() }
-  if problem:
-    result['error'] = problem
-    print(f'{YELLOW}{problem}{COL_END}')
-  else:
-    print(f'{DK_GREY}Exit code {proc.returncode}{COL_END}')
-  return result
-
-# shell commands attempted since the last answer, so a note of them can replace the tool calls that get pruned from the history
-shell_runs: list[tuple[str, str]] = []
-SHELL_RECORD_COMMAND_LIMIT = 500
-
-def shell_record() -> str:
-  """Create a record of the shell commands attempted for an answer and how they ended, so the model knows what it did in earlier turns."""
-  if not shell_runs:
-    return ''
-  lines = []
-  for command, outcome in shell_runs:
-    if len(command) > SHELL_RECORD_COMMAND_LIMIT:
-      command = command[:SHELL_RECORD_COMMAND_LIMIT] + ' ... [truncated]'
-    lines += [command, f'# {outcome}']
-  return '[Shell commands run for this answer (outputs not kept):]\n```bash\n' + '\n'.join(lines) + '\n```\n\n'
-
-def run_shell_tool(tool_args: dict) -> dict:
-  """The built-in shell tool: validate the arguments, get the user's approval, then run the command."""
-  command = tool_args.get('command')
-  if not isinstance(command, str) or not command.strip():
-    return { 'error': "Missing required argument 'command': a non-empty string." }
-  timeout = tool_args.get('timeout', SHELL_DEFAULT_TIMEOUT)
-  if isinstance(timeout, bool) or not isinstance(timeout, int) or not 1 <= timeout <= SHELL_MAX_TIMEOUT:
-    return { 'error': f"'timeout' must be a whole number of seconds from 1 to {SHELL_MAX_TIMEOUT}." }
-  segments, err = analyse_shell_command(command)
-  if err:
-    return { 'error': err }
-  denied = approve_shell_command(command, segments)
-  if denied:
-    shell_runs.append((command, 'not run: the user denied permission'))
-    return { 'error': denied }
-  result = run_shell(command, timeout)
-  shell_runs.append((command, result['error'] if 'error' in result else f"exit code {result['exit_code']}"))
-  return result
-
-
-# ---------- Code mode --------------------------------------------------------
-
-CODEMODE_OUTPUT_LIMIT = 20000
-CODEMODE_LIMITS = { 'max_feed_duration_secs': 10, 'max_memory': 256 * 1024 * 1024 }
-
-def _truncate(text: str) -> str:
-  if len(text) <= CODEMODE_OUTPUT_LIMIT:
-    return text
-  return text[:CODEMODE_OUTPUT_LIMIT] + f'\n... [truncated, {len(text) - CODEMODE_OUTPUT_LIMIT} more characters. Narrow the output.]'
-
-def run_in_monty(code: str, inputs: dict, external_functions: dict) -> dict:
-  """Run Python code in the Monty sandbox, which can only reach the host through the given functions.
-  If successful, returns the result of the last expression and the printed stdout.
-  If error, returns an error the model can use to correct its code and the printed stdout."""
-  stdout = CollectString()
-  try:
-    with Monty() as pool:
-      with pool.checkout(limits=CODEMODE_LIMITS) as session:
-        value = session.feed_run(code, inputs=inputs, external_lookup=external_functions, print_callback=stdout)
-  except MontyError as err:
-    result = { 'error': f'{type(err).__name__}: {err}' }
-    if stdout.output:
-      result['stdout'] = _truncate(stdout.output)
-    return result
-  except Exception as err:
-    return { 'error': f'Sandbox failure: {err}' }
-  result = {}
-  if stdout.output:
-    result['stdout'] = _truncate(stdout.output)
-  if value is not None:
-    text = json.dumps(value, default=repr, ensure_ascii=False)
-    result['result'] = json.loads(text) if len(text) <= CODEMODE_OUTPUT_LIMIT else _truncate(text)
-  return result
-
-def _tool_catalog() -> list[dict]:
-  with _mcp_tools_lock:
-    discovered = list(mcp_tools)
-  builtin = [dict(tool) for tool in BUILTIN_TOOLS]
-  return builtin + [{ 'server': server_name, 'name': tool.name, 'description': tool.description or '', 'input_schema': tool.input_schema }
-                    for server_name, tool in discovered]
-
-def _call_tool_from_sandbox(server: str, tool: str, args: dict | None = None) -> dict:
-  """The call_tool function exposed to sandboxed code. Each call goes through run_tool, so the user approves it as usual."""
-  if not isinstance(args, (dict, type(None))):
-    raise TypeError('args must be a dict')
-  if not any(t['server'] == server and t['name'] == tool for t in _tool_catalog()):
-    raise ValueError(f"unknown tool '{tool}' on server '{server}'. Use the search tool to find available tools.")
-  name = f'{server}__{tool}'
-  print(f'{DK_GREY}Sandbox is running tool: {server} {tool} {args or {}}{COL_END}')
-  return run_tool(name, args or {})
-
-def run_codemode_tool(name: str, args: dict) -> tuple[dict, bool]:
-  """Run the search or execute_code tool. Returns the result, and whether the call itself was malformed."""
-  code = args.get('code')
-  if not isinstance(code, str) or not code.strip():
-    return { 'error': "Missing required argument 'code': a non-empty string of Python code." }, True
-  if name == 'search':
-    print(f'{DK_GREY}Searching tools{COL_END}')
-    return run_in_monty(code, { 'tools': _tool_catalog() }, {}), False
-  code_block = "\n".join("| " + line for line in code.splitlines())
-  print(f'{DK_GREY}Running sandbox code:\n{code_block}{COL_END}')
-  return run_in_monty(code, {}, { 'call_tool': _call_tool_from_sandbox }), False
-
-CODEMODE_RECORD_LIMIT = 2000
-
-def codemode_record(messages: list[dict]) -> str:
-  """Create a record containing the code that was run successfully, so the model can know what it did in earlier turns."""
-
-  # collect results for each tool call
-  results = {}
-  for m in messages:
-    if m.get('role') == 'tool':
-      try:
-        results[m.get('tool_call_id')] = json.loads(m.get('content') or '{}')
-      except json.JSONDecodeError:
-        results[m.get('tool_call_id')] = {}
-
-  # collect the executed code blocks from all the tool results 
-  blocks = []
-  for m in messages:
-    for tc in m.get('tool_calls') or []:
-      if tc['function']['name'] != 'execute_code':
-        continue
-      result = results.get(tc.get('id'))
-      if not isinstance(result, dict) or 'error' in result:
-        continue
-      try:
-        code = json.loads(tc['function'].get('arguments') or '{}').get('code') or ''
-      except (json.JSONDecodeError, AttributeError):
-        continue
-      if len(code) > CODEMODE_RECORD_LIMIT:
-        code = code[:CODEMODE_RECORD_LIMIT] + '\n# ... [truncated]'
-      blocks.append(f'```python\n{code}\n```')
-  if not blocks:
-    return ''
-  return '[Code run with execute_code for this answer (outputs not kept):]\n' + '\n'.join(blocks) + '\n\n'
+  """The tools to offer the LLM: in code mode just search and execute_code, otherwise the built-in and MCP tools."""
+  return codemode.CODEMODE_TOOLS if state.codemode else tools.tool_schemas()
 
 
 # ---------- Context compaction -----------------------------------------------
@@ -764,10 +124,10 @@ class Chat:
                  f"Once you have answered, tool calls and their outputs are removed from the conversation to save space. "
                  f"A note is added in their place with the code you ran successfully, and any shell commands that were run. "
                  f"To get the data again, or to act on it, call the tools again. "
-                 f"The available servers are: {', '.join([BUILTIN_SERVER] + list(mcp_server_config))}. "
-                 f"To run a shell command such as a build or test, use call_tool('{BUILTIN_SERVER}', '{SHELL_TOOL_NAME}', {{'command': ...}}), which returns exit_code, stdout and stderr.")
+                 f"The available servers are: {', '.join([config.BUILTIN_SERVER] + list(mcp_client.server_config))}. "
+                 f"To run a shell command such as a build or test, use call_tool('{config.BUILTIN_SERVER}', '{shell.SHELL_TOOL_NAME}', {{'command': ...}}), which returns exit_code, stdout and stderr.")
     else:
-      prompt += (f" You can run non-interactive shell commands, such as builds and tests, using the {SHELL_TOOL_FUNCTION} tool."
+      prompt += (f" You can run non-interactive shell commands, such as builds and tests, using the {shell.SHELL_TOOL_FUNCTION} tool."
                  f" Once you have answered, tool calls and their outputs are removed from the conversation to save space."
                  f" A note is added in their place listing the shell commands that were run and how they ended."
                  f" Run a command again if you need its output.")
@@ -847,12 +207,12 @@ class Chat:
             content = json.dumps({ 'error': f'Invalid JSON arguments: {err}. Received: {raw_args[:500]}.{hint} '
                                             'Retry the call with valid JSON arguments.' })
           else:
-            if state.codemode and fn in CODEMODE_TOOL_NAMES:
-              result, malformed = run_codemode_tool(fn, args)
+            if state.codemode and fn in codemode.CODEMODE_TOOL_NAMES:
+              result, malformed = codemode.run_codemode_tool(fn, args)
               turn_had_bad_call = turn_had_bad_call or malformed
             else:
               print(f"{DK_GREY}Calling tool: {fn.replace('__', ' ')} {args}{COL_END}")
-              result = run_tool(fn, args)
+              result = tools.run_tool(fn, args)
             content = json.dumps(result)
           self.conversation.append({ 'role': 'tool', 'tool_call_id': tc['id'], 'name': fn, 'content': content })
 
@@ -861,7 +221,7 @@ class Chat:
           print(f'{RED}Too many invalid tool calls, giving up.{COL_END}')
           self.conversation = self.conversation[:tool_call_start]
           tool_call_start = None
-          shell_runs.clear()
+          shell.shell_runs.clear()
           bad_tool_calls = 0
           self._end_turn()
           if one_shot:
@@ -877,8 +237,8 @@ class Chat:
         # we can now prune the tool_calls and tool results to save tokens.
         # for codemode we condense multiple tool calls down to a record containing the executed code so the model knows what it did.
         # shell commands are also recorded, as their effects persist and the model needs to know they were run.
-        tool_note = (codemode_record(self.conversation[tool_call_start:]) if state.codemode else '') + shell_record()
-        shell_runs.clear()
+        tool_note = (codemode.codemode_record(self.conversation[tool_call_start:]) if state.codemode else '') + shell.shell_record()
+        shell.shell_runs.clear()
         self.conversation = self.conversation[:tool_call_start]
         tool_call_start = None
       
@@ -1085,10 +445,10 @@ def main():
       if err:
         print(f'{RED}{err}{COL_END}')
         sys.exit(1)
-      load_mcp_config()
-      load_permissions()
+      mcp_client.load_mcp_config()
+      permissions.load_permissions()
       state.codemode = args.codemode
-      connect_mcp_servers()
+      mcp_client.connect_mcp_servers()
       chat = Chat(model)
       chat.start(prompt, args.quick)
   except (KeyboardInterrupt, EOFError):
