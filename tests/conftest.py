@@ -7,7 +7,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import hans
-from core import config, state
+from core import config, providers, state
 
 
 @pytest.fixture(autouse=True)
@@ -20,9 +20,9 @@ def isolated(tmp_path, monkeypatch):
   monkeypatch.setattr(config, 'APP_DIR', str(tmp_path))
   monkeypatch.setattr(hans, 'mcp_tools', [])
   monkeypatch.setattr(hans, 'mcp_server_config', {})
-  monkeypatch.setattr(hans, 'providers_config', {})
-  monkeypatch.setattr(hans, 'default_model_ref', None)
-  monkeypatch.setattr(hans, 'compaction_model_ref', None)
+  monkeypatch.setattr(providers, 'providers_config', {})
+  monkeypatch.setattr(providers, 'default_model_ref', None)
+  monkeypatch.setattr(providers, 'compaction_model_ref', None)
   hans.allowed_tools.clear()
   hans.denied_tools.clear()
   hans.shell_runs.clear()

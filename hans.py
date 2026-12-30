@@ -6,7 +6,6 @@ import shutil
 import signal
 import subprocess
 import sys
-import requests
 import json
 import argparse
 import asyncio
@@ -18,16 +17,12 @@ from mcp.client.streamable_http import streamable_http_client
 from mcp.client.stdio import stdio_client, StdioServerParameters
 from mcp.types import Tool, Root, ListRootsResult
 from pathlib import Path
-from requests.models import HTTPError
 from pydantic_monty import Monty, CollectString, MontyError
-from core import config, state
+from core import config, state, providers, llm
 from core.render import render_markdown, StreamPrinter
 from core.shell_analysis import analyse_shell_command
 from core.usage import new_usage, sum_usage
 from core.ui import (STOP_CHAR, WHITE, GREEN, BR_GREEN, YELLOW, BR_YELLOW, CYAN, BR_CYAN, RED, DK_GREY, COL_END)
-
-# default for all models, unless over-ridden in providers.json
-DEFAULT_MAX_TOKENS = 2048
 
 # when size of conversation exceeds this threshold the conversation will be compacted to reduce token usage
 AUTO_COMPACT_THRESHOLD = 25
@@ -40,165 +35,6 @@ mcp_server_config: dict = {}
 mcp_tools: list[tuple[str, Tool]] = []
 
 _mcp_tools_lock = threading.Lock()
-
-# providers config, read from providers.json at startup and on /model command
-# provider name -> provider config
-providers_config: dict[str, dict] = {}
-
-# default model, as defined in providers config
-default_model_ref: str | None = None
-# model to use for compaction, as defined in providers config
-compaction_model_ref: str | None = None
-
-
-
-# ---------- Model providers --------------------------------------------------------
-
-
-def _validate_providers_config(config) -> str | None:
-  """Check the structure of a providers.json config. Returns an error message, or None if valid."""
-  if not isinstance(config, dict):
-    return 'top level must be an object'
-  for key in ('defaultModel', 'compactionModel'):
-    if key in config and not (isinstance(config[key], str) and config[key]):
-      return f"'{key}' must be a non-empty string"
-  providers = config.get('providers')
-  if not isinstance(providers, dict) or not providers:
-    return "'providers' must be a non-empty object"
-  for pname, provider in providers.items():
-    if not pname or '/' in pname:
-      return f"invalid provider name '{pname}' (must not be empty or contain '/')"
-    if not isinstance(provider, dict):
-      return f"provider '{pname}' must be an object"
-    if not (isinstance(provider.get('baseUrl'), str) and provider['baseUrl']):
-      return f"provider '{pname}': 'baseUrl' must be a non-empty string"
-    if 'apiKey' in provider and not (isinstance(provider['apiKey'], str) and provider['apiKey']):
-      return f"provider '{pname}': 'apiKey' must be a non-empty string"
-    models = provider.get('models')
-    if not isinstance(models, list) or not models:
-      return f"provider '{pname}': 'models' must be a non-empty list"
-    seen = set()
-    for model in models:
-      if not isinstance(model, dict):
-        return f"provider '{pname}': each model must be an object"
-      for key in ('name', 'id'):
-        if not (isinstance(model.get(key), str) and model[key]):
-          return f"provider '{pname}': each model needs a non-empty '{key}'"
-      if '/' in model['name']:
-        return f"provider '{pname}': model name '{model['name']}' must not contain '/'"
-      if model['name'].lower() in seen:
-        return f"provider '{pname}': duplicate model name '{model['name']}'"
-      seen.add(model['name'].lower())
-      for key in ('tools', 'stopChar', 'streamUsage'):
-        if key in model and not isinstance(model[key], bool):
-          return f"model '{pname}/{model['name']}': '{key}' must be true or false"
-      if 'maxTokens' in model and (isinstance(model['maxTokens'], bool) or not isinstance(model['maxTokens'], int) or model['maxTokens'] < 1):
-        return f"model '{pname}/{model['name']}': 'maxTokens' must be a positive integer"
-      if 'extraParams' in model and not isinstance(model['extraParams'], dict):
-        return f"model '{pname}/{model['name']}': 'extraParams' must be an object"
-  return None
-
-def find_model(query: str, providers: dict | None = None) -> tuple[tuple[str, dict] | None, str | None]:
-  """Look up a model by 'provider/name', or by bare 'name' if it is unique across providers.
-  Returns ((provider_name, model), None) or (None, error message).
-  """
-  providers = providers_config if providers is None else providers
-  query = query.strip().lower()
-  if '/' in query:
-    provider_query, model_query = query.split('/', 1)
-  else:
-    provider_query, model_query = None, query
-    
-  # find matches for provider and model
-  matches: list[tuple[str, dict]] = []
-  for provider_name, provider in providers.items():
-    if provider_query is None or provider_name.lower() == provider_query:
-        for model in provider['models']:
-            if model['name'].lower() == model_query:
-                matches.append((provider_name, model))
-
-  if not matches:
-    return None, f"Unknown model '{model_query}'."
-  if len(matches) > 1:
-    options = ', '.join(f'{pname}/{model["name"]}' for pname, model in matches)
-    return None, f"Model name '{model_query}' is ambiguous. Use one of: {options}"
-  return matches[0], None
-
-def _missing_env_vars(provider: dict) -> list[str]:
-  """Returns list of any unset env vars in a provider's config.
-  Looks for ${VAR} in the baseUrl or apiKey settings.
-  """
-  names = config.ENV_PLACEHOLDER.findall(provider['baseUrl']) + config.ENV_PLACEHOLDER.findall(provider.get('apiKey') or '')
-  return [name for name in dict.fromkeys(names) if not os.environ.get(name)]
-
-def _interpolate_env(value: str) -> str:
-  return config.ENV_PLACEHOLDER.sub(lambda m: os.environ[m.group(1)], value)
-
-def resolve_model(model_query: str) -> tuple[dict | None, str | None]:
-  """Looks up a model and resolves it into a dict containing all required model parameters.
-  Interpolates any env vars specified in the config.
-  Returns (model config, None) if successful or (None, error message) if model could not be fully resolved.
-  """
-  found, err = find_model(model_query)
-  if err:
-    return None, err
-  pname, model = found
-  provider = providers_config[pname]
-  missing = _missing_env_vars(provider)
-  if missing:
-    return None, f"Provider '{pname}' needs env var {', '.join(missing)} to be set."
-  base_url = _interpolate_env(provider['baseUrl'])
-  return {
-    'ref': f'{pname}/{model["name"]}',
-    'id': model['id'],
-    'url': base_url.rstrip('/') + '/chat/completions',
-    'api_key': _interpolate_env(provider['apiKey']) if provider.get('apiKey') else None,
-    'tools': model.get('tools', True),
-    'stop_char': model.get('stopChar', False),
-    'max_tokens': model.get('maxTokens', DEFAULT_MAX_TOKENS),
-    'stream_usage': model.get('streamUsage', True),
-    'extra_params': dict(model.get('extraParams') or {}),
-  }, None
-
-def available_models() -> dict[str, list[str]]:
-  """Models grouped by provider, excluding providers whose env vars are not set."""
-  return {
-    pname: [f'{pname}/{model["name"]}' for model in provider['models']]
-    for pname, provider in providers_config.items() if not _missing_env_vars(provider)
-  }
-
-def load_providers_config() -> str | None:
-  """Read the providers config from json file. Returns an error message on failure, in which case any
-  previously loaded config is left unchanged."""
-  global providers_config, default_model_ref, compaction_model_ref
-  path = config.providers_path()
-  try:
-    with open(path, 'r') as f:
-      config_content = json.load(f)
-  except FileNotFoundError:
-    return f'Providers config file not found: {path}. Copy providers.json.example to providers.json and edit it.'
-  except json.JSONDecodeError as err:
-    return f'Providers config file {path} does not contain valid JSON: {err}'
-  err = _validate_providers_config(config_content)
-  if err:
-    return f'Invalid providers config in {path}: {err}'
-  for key in ('defaultModel', 'compactionModel'):
-    if key in config_content:
-      _, err = find_model(config_content[key], config_content['providers'])
-      if err:
-        return f"Invalid providers config in {path}: '{key}': {err}"
-  providers_config = config_content['providers']
-  default_model_ref = config_content.get('defaultModel')
-  compaction_model_ref = config_content.get('compactionModel')
-  return None
-
-def initial_model_ref() -> str:
-  """The model to use at startup when none is given: defaultModel, else the first model listed."""
-  if default_model_ref:
-    return default_model_ref
-  provider_name, provider = next(iter(providers_config.items()))
-  return f'{provider_name}/{provider["models"][0]["name"]}'
-
 
 # ---------- MCP tools---------------------------------------------------------
 
@@ -824,216 +660,7 @@ def codemode_record(messages: list[dict]) -> str:
   return '[Code run with execute_code for this answer (outputs not kept):]\n' + '\n'.join(blocks) + '\n\n'
 
 
-# ---------- LLM interface ----------------------------------------------------
-
-def as_text(value) -> str | None:
-  """Helper to return value as a string.
-
-  Response token may have been co-erced to a non-string when serialised,
-  so, if necessary, this reverses that to ensure it is a string.
-  """
-  if value is None or isinstance(value, str):
-    return value
-  return json.dumps(value)
-
-def _to_int(value) -> int:
-  try:
-    return int(value or 0)
-  except (TypeError, ValueError):
-    return 0
-
-def parse_usage(u: dict | None) -> dict | None:
-  """Build a usage object from an OpenAI-compatible response (or None if there isn't one)."""
-  if not isinstance(u, dict):
-    return None
-  prompt = _to_int(u.get('prompt_tokens', u.get('input_tokens')))
-  completion = _to_int(u.get('completion_tokens', u.get('output_tokens')))
-  prompt_details = u.get('prompt_tokens_details') or u.get('input_tokens_details') or {}
-  completion_details = u.get('completion_tokens_details') or u.get('output_tokens_details') or {}
-
-  reasoning = _to_int(
-     completion_details.get('reasoning_tokens') or completion_details.get('thinking_tokens')
-   )
-
-  return {
-    'prompt': prompt,
-    'completion': completion,
-    'total': _to_int(u.get('total_tokens')) or prompt + completion,
-    'cached': _to_int(prompt_details.get('cached_tokens')) if isinstance(prompt_details, dict) else 0,
-    'reasoning': reasoning
-  }
-
-def raise_for_bad_response(response):
-  if not response.ok:
-    try:
-        # Try to parse JSON error details
-        err_info = response.json()
-        err_msg = err_info.get('error') or err_info.get('message') or response.text
-    except Exception:
-        err_msg = response.text
-    raise HTTPError(f'{response.status_code}: {err_msg}')
-
-def synchronous_llm_request(creds: dict[str, str], model: str, payload: dict[str, str]):
-  """Send a request to cloudflare workers AI and wait for complete reponse (only used for images)."""
-  urlTemplate = 'https://api.cloudflare.com/client/v4/accounts/{account}/ai/run/{cf_model}'
-  url = urlTemplate.format(account=creds['account'], cf_model=model)
-  hdrs = {'Authorization': 'Bearer '+ creds['token']}
-
-  try:
-    response = requests.post(url, headers=hdrs, data=json.dumps(payload))
-    raise_for_bad_response(response)
-  except Exception as err:
-    print(f'{RED}Error: {err}{COL_END}')
-    return ''
-
-  result = response.json().get('result')
-  if result is None:
-    print('Unexpected response from Workers AI:\n', response.json())
-    return ''
-
-  answer = as_text(result.get('description'))
-  if answer is None:
-    print(f'Failed to parse {model} response:', result)
-    answer = ''
-
-  return answer
-
-def streaming_llm_request(model: dict, payload: dict, on_text, on_reasoning):
-  """Send a request to the model's OpenAI-compatible chat completions endpoint and receive server-sent event (SSE) 
-  stream with incremental response. Response deltas are passed to callbacks for rendering as they come in.
-  """
-  on_text = on_text or (lambda _: None)
-  on_reasoning = on_reasoning or (lambda _: None)
-  url = model['url']
-  hdrs = { 'Content-Type': 'application/json', 'Accept': 'text/event-stream' }
-  if model['api_key']:
-    hdrs['Authorization'] = 'Bearer ' + model['api_key']
-  payload = { **payload, 'model': model['id'], 'stream': True }
-  if model.get('stream_usage', True):
-    # without this, OpenAI-style servers don't report token usage in the stream
-    payload['stream_options'] = { 'include_usage': True }
-
-  answer = ''
-  reasoning = ''
-  # the key used in the model api for reasoning, use this as default but we'll change it if model uses something different
-  reasoning_key = 'reasoning_content'
-  finish_reason = None
-  # tool call fragments, keyed by their index in the response, accumulated across chunks
-  tool_frags: dict[int, dict] = {}
-  complete = False
-  # providers may repeat running totals, so keep only the last usage object seen
-  raw_usage = None
-
-  try:
-    with requests.post(url, headers=hdrs, data=json.dumps(payload), stream=True, timeout=(10, 300)) as response:
-      raise_for_bad_response(response)
-      response.encoding = 'utf-8'
-      for line in response.iter_lines(decode_unicode=True):
-        # blank lines separate events, and ':' lines are keep-alive comments
-        if not line or line.startswith(':') or not line.startswith('data:'):
-          continue
-        data = line[len('data:'):].strip()
-        if data == '[DONE]':
-          complete = True
-          break
-        try:
-          chunk = json.loads(data)
-        except json.JSONDecodeError:
-          print(f'Invalid JSON response: {data}')
-          continue
-
-        if chunk.get('usage'):
-          raw_usage = chunk['usage']
-          
-        choices = chunk.get('choices') or []
-        if not choices:
-          # final usage-only chunk
-          continue
-        choice = choices[0]
-        delta = choice.get('delta') or {}
-
-        text = as_text(delta.get('content')) or ''
-        if text:
-          answer += text
-          on_text(text)
-
-        # some models have 'reasoning', others have 'reasoning_content', claude has 'reasoning_text'
-        for key in ('reasoning_content', 'reasoning', 'reasoning_text'):
-          thinking = as_text(delta.get(key)) or ''
-          if thinking:
-            # remember which key this model uses, so we can echo it back when making tool calls
-            reasoning_key = key
-            reasoning += thinking
-            on_reasoning(thinking)
-            break
-
-        for tc in delta.get('tool_calls') or []:
-          index = tc.get('index')
-          if index is None:
-            index = max(tool_frags) if tool_frags else 0
-          if index not in tool_frags:
-            # create new tool frag
-            tool_frags[index] = { 'id': None, 'name': None, 'arguments': '' }
-          frag = tool_frags[index]  
-          # populate tool frag from tool_call chunk                                                                                                                                                             ┃
-          if tc.get('id'):
-            frag['id'] = tc['id']
-          function = tc.get('function') or {}
-          if function.get('name'):
-            frag['name'] = function['name']
-          # arguments arrive as partial JSON string fragments
-          frag['arguments'] += function.get('arguments') or ''
-
-        if choice.get('finish_reason'):
-          finish_reason = choice['finish_reason']
-  except Exception as err:
-    print(f'\n{RED}Error: {err}{COL_END}')
-    return None
-
-  if not complete:
-    # the stream should always end with a [DONE] sentinel, so this means it was cut short
-    print(f'\n{RED}Response stream ended unexpectedly.{COL_END}')
-
-  tool_calls = [
-    {
-      'id': frag['id'] or f'call_{index}',
-      'type': 'function',
-      'function': { 'name': frag['name'], 'arguments': frag['arguments'] or '{}' }
-    }
-    for index, frag in sorted(tool_frags.items()) if frag['name']
-  ]
-
-  if model['stop_char']:
-    # our system prompt asks to append special stop char, so if it's not there then response is (probably) truncated
-    truncated = STOP_CHAR not in answer[-10:] and len(answer) > 800
-    # strip the stop char from the answer
-    answer = answer.rstrip().removesuffix(STOP_CHAR).rstrip()
-  else:
-    # model should report truncation as either 'model_length' or 'length'
-    truncated = finish_reason in ('length', 'model_length')
-
-  return answer, reasoning, reasoning_key, truncated, tool_calls, parse_usage(raw_usage)
-
-def prompt_llm(model: dict, messages: list[dict[str, str]], on_text=None, on_reasoning=None):
-  payload = { 
-    'messages': messages,
-    'max_tokens': model['max_tokens']
-  }
-
-  if model['tools']:
-    # model supports MCP tool calling
-    tools = get_tools()
-    if tools:
-      payload['tools'] = tools
-
-  # merge any per-model extra parameters (e.g. reasoning_effort) from providers.json
-  payload.update(model.get('extra_params') or {})
-
-  # assume all our models support streaming
-  result = streaming_llm_request(model, payload, on_text, on_reasoning)
-  if result is None:
-    return '','','reasoning_content',False,[],None
-  return result
+# ---------- Context compaction -----------------------------------------------
 
 def get_summary(current_model: dict, messages: list[dict[str, str]]):
   """Summarise the conversation history, using the configured compaction model (a smaller one), or else the current model."""
@@ -1041,13 +668,13 @@ def get_summary(current_model: dict, messages: list[dict[str, str]]):
   user_message = { 'role': 'user', 'content': 'Condense the conversation history into a brief summary (100 words or less) that captures the essential information and context, focussing mainly on details provided by the user' }
   messages = [system_message] + messages + [user_message]
   model = current_model
-  if compaction_model_ref:
-    compaction_model, err = resolve_model(compaction_model_ref)
+  if providers.compaction_model_ref:
+    compaction_model, err = providers.resolve_model(providers.compaction_model_ref)
     if err:
       print(f'{YELLOW}Compaction model unavailable ({err}) - using {current_model["ref"]}.{COL_END}')
     else:
       model = compaction_model
-  answer, *_, usage = prompt_llm(model, messages)
+  answer, *_, usage = llm.prompt_llm(model, messages, get_tools())
   return answer, usage, model['ref']
 
 # ---------- Agent loop and context management --------------------------------
@@ -1193,7 +820,7 @@ class Chat:
         self.conversation.append({ 'role': 'user', 'content': prompt })
 
       printer = StreamPrinter()
-      answer, reasoning, reasoning_key, truncated, tool_calls, usage = prompt_llm(self.model, self.conversation, printer.on_text, printer.on_reasoning)
+      answer, reasoning, reasoning_key, truncated, tool_calls, usage = llm.prompt_llm(self.model, self.conversation, get_tools(), printer.on_text, printer.on_reasoning)
       printer.finish()
       self._record_usage(usage, self.model['ref'])
       
@@ -1336,20 +963,20 @@ class Chat:
   def _print_models(self):
     print(f'{BR_CYAN}Current model: {WHITE}{self.model["ref"]}{COL_END}')
     print(f'{BR_CYAN}Available models:{COL_END}')
-    for pname, refs in available_models().items():
+    for pname, refs in providers.available_models().items():
       model_list = '\n    '.join(ref.split('/', 1)[1] for ref in refs)
       print(f'{BR_YELLOW}  {pname}/\n{WHITE}    {model_list}{COL_END}')
 
   def set_model(self, cmd_args):
     # reload providers config so any edits or env var changes can take effect
-    err = load_providers_config()
+    err = providers.load_providers_config()
     if err:
       print(f'{RED}{err}{COL_END}')
       print(f'{YELLOW}Using previously loaded providers config.{COL_END}')
     if len(cmd_args)==0:
       self._print_models()
       return
-    model, err = resolve_model(cmd_args[0])
+    model, err = providers.resolve_model(cmd_args[0])
     if err:
       print(f'{RED}{err}{COL_END}')
       self._print_models()
@@ -1426,7 +1053,7 @@ def image_to_text(prompt: str, image_filename: str, one_shot: bool):
     exit(1)
   creds = { 'account': cloudFlareAccount, 'token': apiToken }
 
-  answer = synchronous_llm_request(creds, IMAGE_MODEL, payload)
+  answer = llm.synchronous_llm_request(creds, IMAGE_MODEL, payload)
   if len(answer):
     print(render_markdown(answer))
 
@@ -1450,11 +1077,11 @@ def main():
         argparse.ArgumentParser().error(f"Image file '{args.image}' not found.")
       image_to_text(prompt, args.image, args.quick)
     else:
-      err = load_providers_config()
+      err = providers.load_providers_config()
       if err:
         print(f'{RED}{err}{COL_END}')
         sys.exit(1)
-      model, err = resolve_model(args.model or initial_model_ref())
+      model, err = providers.resolve_model(args.model or providers.initial_model_ref())
       if err:
         print(f'{RED}{err}{COL_END}')
         sys.exit(1)
