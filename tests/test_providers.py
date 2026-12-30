@@ -1,0 +1,42 @@
+import pytest
+
+import hans
+
+PROVIDERS = {
+  'one': { 'baseUrl': 'http://a', 'models': [{ 'name': 'Alpha', 'id': 'a' }, { 'name': 'shared', 'id': 's1' }] },
+  'two': { 'baseUrl': 'http://b', 'models': [{ 'name': 'shared', 'id': 's2' }] },
+}
+
+
+def test_find_model_by_full_ref_is_case_insensitive():
+  (provider, model), err = hans.find_model('One/alpha', PROVIDERS)
+  assert err is None
+  assert (provider, model['id']) == ('one', 'a')
+
+
+def test_find_model_by_unique_bare_name():
+  (provider, _), err = hans.find_model('alpha', PROVIDERS)
+  assert err is None and provider == 'one'
+
+
+def test_find_model_ambiguous_and_unknown():
+  assert 'ambiguous' in hans.find_model('shared', PROVIDERS)[1]
+  assert hans.find_model('two/shared', PROVIDERS)[1] is None
+  assert 'Unknown' in hans.find_model('nope', PROVIDERS)[1]
+
+
+def test_valid_config():
+  assert hans._validate_providers_config({ 'providers': PROVIDERS }) is None
+
+
+@pytest.mark.parametrize('config', [
+  [],
+  {},
+  { 'providers': {} },
+  { 'providers': { 'a/b': { 'baseUrl': 'x', 'models': [{ 'name': 'm', 'id': 'i' }] } } },
+  { 'providers': { 'a': { 'baseUrl': 'x', 'models': [] } } },
+  { 'providers': { 'a': { 'baseUrl': 'x', 'models': [{ 'name': 'm', 'id': 'i' }, { 'name': 'M', 'id': 'j' }] } } },
+  { 'providers': { 'a': { 'baseUrl': 'x', 'models': [{ 'name': 'm', 'id': 'i', 'maxTokens': 0 }] } } },
+])
+def test_invalid_configs_are_rejected(config):
+  assert hans._validate_providers_config(config)
