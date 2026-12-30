@@ -213,3 +213,14 @@ When in Code Mode, Hans will expose just two tools to the model:
 ```
 
 Code runs in the [Monty](https://github.com/pydantic/monty) sandbox, which has no file system, environment variable or network access. The only way out is through the `call_tool` API, which enables the model's code to call the MCP tools you have configured, and the built-in shell tool. Each `call_tool` goes through the normal permission checks described above, so the user can approve or deny them. Monty supports a subset of Python (no third-party libraries and a limited standard library). Runs are limited to 10 seconds of execution and 256MB of memory, and output is truncated if too long.
+
+## Development
+
+`hans.py` is the entry point; the rest of the code is in `core/`.
+
+Run the tests with:
+
+```bash
+pip install -r requirements-dev.txt
+pytest
+```
