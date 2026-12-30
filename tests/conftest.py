@@ -7,6 +7,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import hans
+from core import config, state
 
 
 @pytest.fixture(autouse=True)
@@ -14,11 +15,14 @@ def isolated(tmp_path, monkeypatch):
   """Run each test with its own working dir and settings file, and no leftover permissions, tools or shell history."""
   work = tmp_path / 'work'
   work.mkdir()
-  settings = tmp_path / 'settings.json'
-  monkeypatch.setattr(hans, 'working_dir', str(work.resolve()))
-  monkeypatch.setattr(hans, '_settings_path', lambda: str(settings))
-  monkeypatch.setattr(hans, 'codemode', False)
+  monkeypatch.setattr(state, 'working_dir', str(work.resolve()))
+  monkeypatch.setattr(state, 'codemode', False)
+  monkeypatch.setattr(config, 'APP_DIR', str(tmp_path))
   monkeypatch.setattr(hans, 'mcp_tools', [])
+  monkeypatch.setattr(hans, 'mcp_server_config', {})
+  monkeypatch.setattr(hans, 'providers_config', {})
+  monkeypatch.setattr(hans, 'default_model_ref', None)
+  monkeypatch.setattr(hans, 'compaction_model_ref', None)
   hans.allowed_tools.clear()
   hans.denied_tools.clear()
   hans.shell_runs.clear()

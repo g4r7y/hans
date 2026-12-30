@@ -1,6 +1,7 @@
 import json
 
 import hans
+from core import state
 
 
 def run(command, **extra):
@@ -15,7 +16,16 @@ def test_run_shell_captures_output_and_exit_code(answers):
 
 def test_runs_in_working_dir(answers):
   answers('y')
-  assert run('pwd')['stdout'].strip() == hans.working_dir
+  assert run('pwd')['stdout'].strip() == state.working_dir
+
+
+def test_cd_command_changes_where_commands_run(answers, tmp_path, monkeypatch):
+  monkeypatch.chdir(tmp_path)  # restores the real cwd afterwards, as /cd calls os.chdir
+  (tmp_path / 'work' / 'sub').mkdir()
+  chat = hans.Chat({ 'tools': True, 'stop_char': False, 'ref': 'test/model' })
+  chat.change_dir(['sub'])
+  answers('y')
+  assert run('pwd')['stdout'].strip() == str(tmp_path / 'work' / 'sub')
 
 
 def test_timeout_kills_command(answers):

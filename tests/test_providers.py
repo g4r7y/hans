@@ -1,3 +1,5 @@
+import json
+
 import pytest
 
 import hans
@@ -40,3 +42,19 @@ def test_valid_config():
 ])
 def test_invalid_configs_are_rejected(config):
   assert hans._validate_providers_config(config)
+
+
+def test_load_providers_config_reads_providers_json(tmp_path):
+  (tmp_path / 'providers.json').write_text(json.dumps({ 'defaultModel': 'alpha', 'providers': PROVIDERS }))
+  assert hans.load_providers_config() is None
+  assert hans.providers_config == PROVIDERS
+  assert hans.default_model_ref == 'alpha'
+
+
+def test_load_providers_config_reports_missing_file():
+  assert 'not found' in hans.load_providers_config()
+
+
+def test_load_providers_config_rejects_unknown_default(tmp_path):
+  (tmp_path / 'providers.json').write_text(json.dumps({ 'defaultModel': 'nope', 'providers': PROVIDERS }))
+  assert 'defaultModel' in hans.load_providers_config()

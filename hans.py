@@ -27,28 +27,14 @@ from mcp.types import Tool, Root, ListRootsResult
 from pathlib import Path
 from requests.models import HTTPError
 from pydantic_monty import Monty, CollectString, MontyError
+from core import config, state
+from core.ui import (STOP_CHAR, WHITE, BR_WHITE, GREEN, BR_GREEN, YELLOW, BR_YELLOW, CYAN, BR_CYAN, RED, DK_GREY, COL_END)
 
 # default for all models, unless over-ridden in providers.json
 DEFAULT_MAX_TOKENS = 2048
 
 # when size of conversation exceeds this threshold the conversation will be compacted to reduce token usage
 AUTO_COMPACT_THRESHOLD = 25
-
-# The system prompt asks for this stop character at the end of each answer, so we can detect truncation.
-# Only needed for llama models, this behaviour needs to be enabled for the model by setting "stopChar":true in providers.json
-STOP_CHAR = '⏎'
-
-WHITE     = '\033[37m'
-BR_WHITE  = '\033[97m'
-GREEN     = '\033[32m'
-BR_GREEN  = '\033[92m'
-YELLOW    = '\033[33m'
-BR_YELLOW = '\033[93m'
-CYAN      = '\033[36m'
-BR_CYAN   = '\033[96m'
-RED       = '\033[31m'
-DK_GREY   = '\033[90m'
-COL_END   = '\033[0m'
 
 
 # MCP server config, read from mcp.json file at startup
@@ -59,10 +45,6 @@ mcp_tools: list[tuple[str, Tool]] = []
 
 _mcp_tools_lock = threading.Lock()
 
-# When code mode is enabled the LLM is given only 'search' and 'execute_code' tools. It is instructed 
-# to write Python (run in the Monty sandbox) to call MCP tools
-codemode: bool = False
-
 # providers config, read from providers.json at startup and on /model command
 # provider name -> provider config
 providers_config: dict[str, dict] = {}
@@ -72,11 +54,6 @@ default_model_ref: str | None = None
 # model to use for compaction, as defined in providers config
 compaction_model_ref: str | None = None
 
-# the current working directory, changed with the /cd command. MCP tool calls are constrained to it.
-working_dir: str = os.path.realpath(os.getcwd())
-
-CWD_PLACEHOLDER = '${cwd}'
-ENV_PLACEHOLDER = re.compile(r'\$\{(\w+)\}')
 
 
 # ---------- Model providers --------------------------------------------------------
@@ -155,11 +132,11 @@ def _missing_env_vars(provider: dict) -> list[str]:
   """Returns list of any unset env vars in a provider's config.
   Looks for ${VAR} in the baseUrl or apiKey settings.
   """
-  names = ENV_PLACEHOLDER.findall(provider['baseUrl']) + ENV_PLACEHOLDER.findall(provider.get('apiKey') or '')
+  names = config.ENV_PLACEHOLDER.findall(provider['baseUrl']) + config.ENV_PLACEHOLDER.findall(provider.get('apiKey') or '')
   return [name for name in dict.fromkeys(names) if not os.environ.get(name)]
 
 def _interpolate_env(value: str) -> str:
-  return ENV_PLACEHOLDER.sub(lambda m: os.environ[m.group(1)], value)
+  return config.ENV_PLACEHOLDER.sub(lambda m: os.environ[m.group(1)], value)
 
 def resolve_model(model_query: str) -> tuple[dict | None, str | None]:
   """Looks up a model and resolves it into a dict containing all required model parameters.
@@ -198,26 +175,25 @@ def load_providers_config() -> str | None:
   """Read the providers config from json file. Returns an error message on failure, in which case any
   previously loaded config is left unchanged."""
   global providers_config, default_model_ref, compaction_model_ref
-  # config path should be in same dir as this script
-  path = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'providers.json')
+  path = config.providers_path()
   try:
     with open(path, 'r') as f:
-      config = json.load(f)
+      config_content = json.load(f)
   except FileNotFoundError:
     return f'Providers config file not found: {path}. Copy providers.json.example to providers.json and edit it.'
   except json.JSONDecodeError as err:
     return f'Providers config file {path} does not contain valid JSON: {err}'
-  err = _validate_providers_config(config)
+  err = _validate_providers_config(config_content)
   if err:
     return f'Invalid providers config in {path}: {err}'
   for key in ('defaultModel', 'compactionModel'):
-    if key in config:
-      _, err = find_model(config[key], config['providers'])
+    if key in config_content:
+      _, err = find_model(config_content[key], config_content['providers'])
       if err:
         return f"Invalid providers config in {path}: '{key}': {err}"
-  providers_config = config['providers']
-  default_model_ref = config.get('defaultModel')
-  compaction_model_ref = config.get('compactionModel')
+  providers_config = config_content['providers']
+  default_model_ref = config_content.get('defaultModel')
+  compaction_model_ref = config_content.get('compactionModel')
   return None
 
 def initial_model_ref() -> str:
@@ -230,11 +206,11 @@ def initial_model_ref() -> str:
 
 # ---------- MCP tools---------------------------------------------------------
 
-def _resolve_mcp_config(config: dict) -> dict:
+def _resolve_mcp_config(server_config: dict) -> dict:
   """Return a copy of a mcp server config with the ${cwd} placeholder replaced by the working directory."""
   def sub(value):
-    return value.replace(CWD_PLACEHOLDER, working_dir) if isinstance(value, str) else value
-  resolved = dict(config)
+    return value.replace(config.CWD_PLACEHOLDER, state.working_dir) if isinstance(value, str) else value
+  resolved = dict(server_config)
   for key in ('command', 'cwd', 'url'):
     if key in resolved:
       resolved[key] = sub(resolved[key])
@@ -246,7 +222,7 @@ def _resolve_mcp_config(config: dict) -> dict:
 
 async def _list_mcp_roots(context) -> ListRootsResult:
   """For MCP servers that understand roots, tell server that the working dir is the root."""
-  return ListRootsResult(roots=[Root(uri=Path(working_dir).as_uri(), name=os.path.basename(working_dir) or working_dir)])
+  return ListRootsResult(roots=[Root(uri=Path(state.working_dir).as_uri(), name=os.path.basename(state.working_dir) or state.working_dir)])
 
 
 @asynccontextmanager
@@ -348,8 +324,7 @@ def load_mcp_config() -> dict:
   # default to no mcp servers if file not found or other error in config
   mcp_server_config = {}
 
-  # config path should be in same dir as this script
-  path = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'mcp.json')
+  path = config.mcp_path()
   try:
     with open(path, 'r') as f:
       mcp_config = json.load(f)
@@ -409,7 +384,7 @@ def get_tools() -> list[dict]:
   the OpenAI-compatible function-calling schema. 
   In code mode, return just the search and execute_code tools.
   """
-  if codemode:
+  if state.codemode:
     return [SEARCH_TOOL, EXECUTE_CODE_TOOL]
   tools = []
   for tool in BUILTIN_TOOLS:
@@ -437,15 +412,11 @@ def get_tools() -> list[dict]:
 allowed_tools: set[str] = set()
 denied_tools: set[str] = set()
 
-def _settings_path() -> str:
-  # settings file should be in same dir as this script
-  return os.path.join(os.path.dirname(os.path.realpath(__file__)), 'settings.json')
-
 def load_permissions():
   """Read tool permissions from the settings file."""
   allowed_tools.clear()
   denied_tools.clear()
-  path = _settings_path()
+  path = config.settings_path()
   try:
     with open(path, 'r') as f:
       settings = json.load(f)
@@ -466,7 +437,7 @@ def load_permissions():
 
 def save_permissions():
   """Write tool permissions to the settings file."""
-  path = _settings_path()
+  path = config.settings_path()
   tmp_path = f'{path}.tmp'
   try:
     settings = {}
@@ -491,8 +462,8 @@ PATH_ARG_KEYS = {
 }
 
 def _is_within_working_dir(value: str) -> bool:
-  path = os.path.realpath(os.path.join(working_dir, os.path.expanduser(value)))
-  return os.path.commonpath([path, working_dir]) == working_dir
+  path = os.path.realpath(os.path.join(state.working_dir, os.path.expanduser(value)))
+  return os.path.commonpath([path, state.working_dir]) == state.working_dir
 
 def _paths_outside_working_dir(tool_args, key: str = '') -> list[str]:
   """Find any tool arguments that look like paths and resolve outside the working dir."""
@@ -523,7 +494,7 @@ def approve_tool_call(tool_function: str, tool_args: dict) -> bool:
   print(f"{CYAN}Tool call requested: {tool_function.replace('__', ' ')}{COL_END}")
   print(f"{YELLOW}{json.dumps(tool_args, indent=2, ensure_ascii=False)}{COL_END}")
   if outside:
-    print(f"{YELLOW}Warning: outside the working directory ({working_dir}): {', '.join(outside)}{COL_END}")
+    print(f"{YELLOW}Warning: outside the working directory ({state.working_dir}): {', '.join(outside)}{COL_END}")
     options = '[y]es / [n]o'
   else:
     options = '[y]es / [n]o / [a]llow always / [d]eny always'
@@ -974,7 +945,7 @@ def approve_shell_command(command: str, segments: list[dict]) -> str | None:
       for reason in seg['risky']:
         print(f'{YELLOW}    risky: {reason}{COL_END}')
       if seg['outside']:
-        print(f"{YELLOW}    outside the working directory ({working_dir}): {', '.join(seg['outside'])}{COL_END}")
+        print(f"{YELLOW}    outside the working directory ({state.working_dir}): {', '.join(seg['outside'])}{COL_END}")
   if risky or outside:
     options = '[y]es / [n]o'
   elif len(new_keys) == 1:
@@ -1051,7 +1022,7 @@ def run_shell(command: str, timeout: int) -> dict:
   """Run a bash command in the working directory, returning its exit code and output."""
   print(f'{DK_GREY}Running command, Ctrl-C to stop it.{COL_END}')
   try:
-    proc = subprocess.Popen([shutil.which('bash') or '/bin/sh', '-c', command], cwd=working_dir, stdin=subprocess.DEVNULL,
+    proc = subprocess.Popen([shutil.which('bash') or '/bin/sh', '-c', command], cwd=state.working_dir, stdin=subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
   except OSError as err:
     return { 'error': f'Could not start the command: {err}' }
@@ -1825,7 +1796,7 @@ class Chat:
     prompt = main_clause + (stop_clause if self.model['stop_char'] else '')
     if not self.model['tools']:
       return { 'role': 'system', 'content': prompt }
-    if codemode:
+    if state.codemode:
       prompt += (f" You are in Code Mode. You have two tools: search and execute_code. To do anything, write Python code. "
                  f"The code runs in a sandbox that supports a subset of Python (no third-party libraries, limited standard library, no file or network access). "
                  f"First use search to find the tools you need and their input schemas, then use execute_code, "
@@ -1841,7 +1812,7 @@ class Chat:
                  f" Once you have answered, tool calls and their outputs are removed from the conversation to save space."
                  f" A note is added in their place listing the shell commands that were run and how they ended."
                  f" Run a command again if you need its output.")
-    prompt += f" The current working directory is {working_dir}. The user will be asked to confirm any tool calls that go outside the working directory, and any new shell commands."
+    prompt += f" The current working directory is {state.working_dir}. The user will be asked to confirm any tool calls that go outside the working directory, and any new shell commands."
 
     return {
       'role': 'system',
@@ -1917,7 +1888,7 @@ class Chat:
             content = json.dumps({ 'error': f'Invalid JSON arguments: {err}. Received: {raw_args[:500]}.{hint} '
                                             'Retry the call with valid JSON arguments.' })
           else:
-            if codemode and fn in CODEMODE_TOOL_NAMES:
+            if state.codemode and fn in CODEMODE_TOOL_NAMES:
               result, malformed = run_codemode_tool(fn, args)
               turn_had_bad_call = turn_had_bad_call or malformed
             else:
@@ -1947,7 +1918,7 @@ class Chat:
         # we can now prune the tool_calls and tool results to save tokens.
         # for codemode we condense multiple tool calls down to a record containing the executed code so the model knows what it did.
         # shell commands are also recorded, as their effects persist and the model needs to know they were run.
-        tool_note = (codemode_record(self.conversation[tool_call_start:]) if codemode else '') + shell_record()
+        tool_note = (codemode_record(self.conversation[tool_call_start:]) if state.codemode else '') + shell_record()
         shell_runs.clear()
         self.conversation = self.conversation[:tool_call_start]
         tool_call_start = None
@@ -2058,21 +2029,20 @@ class Chat:
     print(f'{BR_CYAN}Model changed to: {self.model["ref"]}{COL_END}')
 
   def change_dir(self, cmd_args):
-    global working_dir
     if len(cmd_args) == 0:
       # no args, so just show the current directory
-      print(f'{BR_CYAN}Working directory: {working_dir}{COL_END}')
+      print(f'{BR_CYAN}Working directory: {state.working_dir}{COL_END}')
       return
-    target = os.path.realpath(os.path.join(working_dir, os.path.expanduser(' '.join(cmd_args))))
+    target = os.path.realpath(os.path.join(state.working_dir, os.path.expanduser(' '.join(cmd_args))))
     if not os.path.isdir(target):
       print(f'{BR_CYAN}Not a directory: {target}{COL_END}')
       return
-    working_dir = target
-    os.chdir(working_dir)
+    state.working_dir = target
+    os.chdir(state.working_dir)
     if len(self.conversation) > 0:
       # update the system message so it has the new working directory
       self.conversation[0] = self._system_message()
-    print(f'{BR_CYAN}Working directory changed to: {working_dir}{COL_END}')
+    print(f'{BR_CYAN}Working directory changed to: {state.working_dir}{COL_END}')
 
   def _quit(self):
     self.done = True
@@ -2130,7 +2100,6 @@ def image_to_text(prompt: str, image_filename: str, one_shot: bool):
 
 
 def main():
-  global codemode
   try:
     parser = argparse.ArgumentParser(description=f'{BR_GREEN}Hans 🐴 {GREEN}Your command-line AI assistant{COL_END}')
     parser.add_argument('text', type=str, nargs='*', default=[], help='initial question to ask.')
@@ -2159,7 +2128,7 @@ def main():
         sys.exit(1)
       load_mcp_config()
       load_permissions()
-      codemode = args.codemode
+      state.codemode = args.codemode
       connect_mcp_servers()
       chat = Chat(model)
       chat.start(prompt, args.quick)

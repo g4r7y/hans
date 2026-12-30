@@ -1,6 +1,7 @@
 import json
 
 import hans
+from core import state
 
 class EndOfScript(Exception):
   pass
@@ -65,7 +66,7 @@ def test_shell_call_is_pruned_and_recorded(monkeypatch, answers):
 
 
 def test_codemode_script_that_errors_after_a_command_still_records_it(monkeypatch, answers):
-  monkeypatch.setattr(hans, 'codemode', True)
+  monkeypatch.setattr(state, 'codemode', True)
   answers('y')
   code = "call_tool('hans', 'run_shell', {'command': 'echo hi'})\n1 / 0"
   replies = [tool_turn(('execute_code', { 'code': code })), answer_turn('It failed.')]
@@ -77,7 +78,7 @@ def test_codemode_script_that_errors_after_a_command_still_records_it(monkeypatc
 
 
 def test_codemode_records_successful_code(monkeypatch):
-  monkeypatch.setattr(hans, 'codemode', True)
+  monkeypatch.setattr(state, 'codemode', True)
   replies = [tool_turn(('execute_code', { 'code': 'x = 40 + 2\nx' })), answer_turn('42')]
   chat, _ = run_chat(monkeypatch, replies, ['go'])
   content = chat.conversation[2]['content']
