@@ -1,10 +1,10 @@
 import pytest
 
-import hans
+from core.shell_analysis import analyse_shell_command
 
 
 def analyse(command):
-  segments, err = hans.analyse_shell_command(command)
+  segments, err = analyse_shell_command(command)
   assert err is None, err
   return segments
 
@@ -57,5 +57,5 @@ def test_dev_null_is_not_outside():
 
 
 def test_unbalanced_quote_is_an_error():
-  segments, err = hans.analyse_shell_command("echo 'unbalanced")
+  segments, err = analyse_shell_command("echo 'unbalanced")
   assert err and 'Could not parse' in err

@@ -13,8 +13,8 @@ def tool_turn(*calls):
   return ('', '', 'reasoning_content', False, tool_calls, None)
 
 
-def answer_turn(text):
-  return (text, '', 'reasoning_content', False, None, None)
+def answer_turn(text, usage=None):
+  return (text, '', 'reasoning_content', False, None, usage)
 
 
 def run_chat(monkeypatch, llm_replies, user_prompts):
@@ -91,3 +91,11 @@ def test_invalid_tool_arguments_are_returned_to_model(monkeypatch):
   tool_message = sent[1][-1]
   assert tool_message['role'] == 'tool' and 'Invalid JSON' in tool_message['content']
   assert [m['role'] for m in chat.conversation] == ['system', 'user', 'assistant']
+
+
+def test_each_model_request_is_recorded_in_usage(monkeypatch):
+  usage = { 'prompt': 10, 'completion': 2, 'total': 12, 'cached': 0, 'reasoning': 0 }
+  chat, _ = run_chat(monkeypatch, [answer_turn('hello', usage)], ['hi'])
+  assert chat.usage_by_model['test/model']['total'] == 12
+  chat.clear()
+  assert chat.usage_by_model == {}

@@ -8,3 +8,7 @@ codemode: bool = False
 
 # the current working directory, changed with the /cd command. Tool calls and shell commands are constrained to it.
 working_dir: str = os.path.realpath(os.getcwd())
+
+def is_within_working_dir(value: str) -> bool:
+  path = os.path.realpath(os.path.join(working_dir, os.path.expanduser(value)))
+  return os.path.commonpath([path, working_dir]) == working_dir
