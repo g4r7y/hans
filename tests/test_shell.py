@@ -1,7 +1,6 @@
 import json
 
-import hans
-from core import permissions, shell, state
+from core import agent, permissions, shell, state
 
 
 def run(command, **extra):
@@ -22,7 +21,7 @@ def test_runs_in_working_dir(answers):
 def test_cd_command_changes_where_commands_run(answers, tmp_path, monkeypatch):
   monkeypatch.chdir(tmp_path)  # restores the real cwd afterwards, as /cd calls os.chdir
   (tmp_path / 'work' / 'sub').mkdir()
-  chat = hans.Chat({ 'tools': True, 'stop_char': False, 'ref': 'test/model' })
+  chat = agent.Chat({ 'tools': True, 'stop_char': False, 'ref': 'test/model' })
   chat.change_dir(['sub'])
   answers('y')
   assert run('pwd')['stdout'].strip() == str(tmp_path / 'work' / 'sub')

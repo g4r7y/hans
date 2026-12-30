@@ -1,7 +1,6 @@
 import json
 
-import hans
-from core import llm, shell, state
+from core import agent, llm, shell, state
 
 class EndOfScript(Exception):
   pass
@@ -25,7 +24,7 @@ def run_chat(monkeypatch, llm_replies, user_prompts):
     sent.append([dict(m) for m in messages])
     return next(replies)
   monkeypatch.setattr(llm, 'prompt_llm', fake_prompt_llm)
-  chat = hans.Chat({ 'tools': True, 'stop_char': False, 'ref': 'test/model' })
+  chat = agent.Chat({ 'tools': True, 'stop_char': False, 'ref': 'test/model' })
   prompts = iter(user_prompts)
   class Session:
     def prompt(self):
