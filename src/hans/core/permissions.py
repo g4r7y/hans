@@ -1,7 +1,7 @@
 import json
 import os
 from hans.core import config, state
-from hans.core.ui import CYAN, YELLOW, RED, COL_END
+from hans.core.ui import BLUE, BR_CYAN, YELLOW, RED, BR_GREEN, GREEN, COL_END, BR_MAGENTA
 
 # tool permissions remembered across sessions, keyed by '<server>__<tool>'
 allowed_tools: set[str] = set()
@@ -82,16 +82,19 @@ def approve_tool_call(tool_function: str, tool_args: dict) -> bool:
   outside = _paths_outside_working_dir(tool_args)
   if tool_function in allowed_tools and not outside:
     return True
-  print(f"{CYAN}Tool call requested: {tool_function.replace('__', ' ')}{COL_END}")
-  print(f"{YELLOW}{json.dumps(tool_args, indent=2, ensure_ascii=False)}{COL_END}")
+  print(f"{BR_MAGENTA}⚙ {BR_CYAN}Tool: {BLUE}{tool_function.replace('__', ' ')}{COL_END}")
+  for k, v in tool_args.items():
+    print(f"    {BLUE}{k}: {json.dumps(v, indent=2, ensure_ascii=False)}{COL_END}")
+
   if outside:
-    print(f"{YELLOW}Warning: outside the working directory ({state.working_dir}): {', '.join(outside)}{COL_END}")
+    print(f"{YELLOW}  warning: {BLUE}{', '.join(outside)}{COL_END}")
+    print(f"{YELLOW}    outside the working directory{COL_END}")
     options = '[y]es / [n]o'
   else:
     options = '[y]es / [n]o / [a]llow always / [d]eny always'
   while True:
     try:
-      answer = input(f"{CYAN}Allow? {options}: {COL_END}").strip().lower()
+      answer = input(f"{BR_GREEN}Allow? {GREEN}{options}: {COL_END}").strip().lower()
     except (EOFError, KeyboardInterrupt):
       print()
       return False

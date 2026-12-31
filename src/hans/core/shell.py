@@ -5,7 +5,7 @@ import subprocess
 import threading
 from hans.core import config, permissions, state
 from hans.core.shell_analysis import analyse_shell_command
-from hans.core.ui import CYAN, YELLOW, DK_GREY, COL_END
+from hans.core.ui import YELLOW, DK_GREY, BLUE, GREEN, BR_GREEN, COL_END, BR_YELLOW, BR_CYAN
 
 SHELL_TOOL_NAME = 'run_shell'
 SHELL_TOOL_FUNCTION = f'{config.BUILTIN_SERVER}__{SHELL_TOOL_NAME}'
@@ -48,20 +48,19 @@ def approve_shell_command(command: str, segments: list[dict]) -> str | None:
   if not (risky or outside or new_keys):
     return None
 
-  print(f'{CYAN}Shell command requested:{COL_END}')
-  print(f'{YELLOW}{command}{COL_END}')
+  print(f'{BR_YELLOW}$ {BR_CYAN}Shell: {BLUE}{command}{COL_END}')
   if len(segments) > 1 or risky or outside:
     for seg in segments:
       if seg['key'] and not seg['risky'] and not seg['outside'] and seg['key'] not in new_keys:
         print(f"{DK_GREY}  allowed: {seg['text']}{COL_END}")
       elif seg['key'] and not seg['risky'] and not seg['outside']:
-        print(f"{CYAN}  new: {seg['text']}  ({seg['key']}){COL_END}")
+        print(f"{YELLOW}  new:     {BLUE}{seg['text']}  ({seg['key']}){COL_END}")
       else:
-        print(f"{YELLOW}  needs approval: {seg['text']}{COL_END}")
+        print(f"{YELLOW}  warning: {BLUE}{seg['text']}{COL_END}")
       for reason in seg['risky']:
         print(f'{YELLOW}    risky: {reason}{COL_END}')
       if seg['outside']:
-        print(f"{YELLOW}    outside the working directory ({state.working_dir}): {', '.join(seg['outside'])}{COL_END}")
+        print(f"{YELLOW}    outside the working directory{COL_END}")
   if risky or outside:
     options = '[y]es / [n]o'
   elif len(new_keys) == 1:
@@ -70,7 +69,7 @@ def approve_shell_command(command: str, segments: list[dict]) -> str | None:
     options = '[y]es / [n]o / [a]llow always (all new)'
   while True:
     try:
-      answer = input(f'{CYAN}Allow? {options}: {COL_END}').strip().lower()
+      answer = input(f'{BR_GREEN}Allow? {GREEN}{options}: {COL_END}').strip().lower()
     except (EOFError, KeyboardInterrupt):
       print()
       break

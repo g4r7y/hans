@@ -80,7 +80,7 @@ def _call_tool_from_sandbox(server: str, tool: str, args: dict | None = None) ->
   if not any(t['server'] == server and t['name'] == tool for t in tools.tool_catalog()):
     raise ValueError(f"unknown tool '{tool}' on server '{server}'. Use the search tool to find available tools.")
   name = f'{server}__{tool}'
-  print(f'{DK_GREY}Sandbox is running tool: {server} {tool} {args or {}}{COL_END}')
+  print(f'{DK_GREY}=> Sandbox calling tool: {server} {tool} {args or {}}{COL_END}')
   return tools.run_tool(name, args or {})
 
 def run_codemode_tool(name: str, args: dict) -> tuple[dict, bool]:
@@ -92,7 +92,7 @@ def run_codemode_tool(name: str, args: dict) -> tuple[dict, bool]:
     print(f'{DK_GREY}Searching tools{COL_END}')
     return run_in_monty(code, { 'tools': tools.tool_catalog() }, {}), False
   code_block = "\n".join("| " + line for line in code.splitlines())
-  print(f'{DK_GREY}Running sandbox code:\n{code_block}{COL_END}')
+  print(f'{DK_GREY}Running code in sandbox:\n{code_block}{COL_END}')
   return run_in_monty(code, {}, { 'call_tool': _call_tool_from_sandbox }), False
 
 CODEMODE_RECORD_LIMIT = 2000

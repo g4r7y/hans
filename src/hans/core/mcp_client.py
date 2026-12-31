@@ -83,8 +83,6 @@ async def call_mcp_tool(server_cfg: dict, tool_function: str, tool_args: dict) -
     return { 'result': text }
 
 def _connect_mcp_server(server_name, server_cfg):        
-    # Show connecting message
-    print(f'{DK_GREY}Connecting to MCP server: {server_name}...{COL_END}')
     try:
         fetched = asyncio.run(_fetch_mcp_tools(server_cfg))
         with tools_lock:
@@ -101,6 +99,7 @@ def connect_mcp_servers():
     if not server_config:
         return
     threads = []
+    print(f'{DK_GREY}Connecting to MCP servers...{COL_END}')
     for server_name, cfg in server_config.items():
         t = threading.Thread(target=_connect_mcp_server, args=(server_name, cfg), daemon=True)
         t.start()
