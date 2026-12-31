@@ -1,6 +1,6 @@
 import types
 
-from core import mcp_client, shell, tools
+from hans.core import mcp_client, shell, tools
 
 
 def fake_mcp_tool(name='status', description='Show status'):

@@ -1,0 +1,30 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "hans"
+version = "0.1.0"
+description = "Your command-line AI assistant"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { file = "LICENSE" }
+dependencies = [
+  "mdv==1.7.5",
+  "prompt_toolkit==3.0.52",
+  "requests==2.32.5",
+  "mcp==2.0.0",
+  "pydantic-monty==1.7.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[project.scripts]
+hans = "hans.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/hans"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

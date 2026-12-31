@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from core import providers
+from hans.core import providers
 
 PROVIDERS = {
   'one': { 'baseUrl': 'http://a', 'models': [{ 'name': 'Alpha', 'id': 'a' }, { 'name': 'shared', 'id': 's1' }] },

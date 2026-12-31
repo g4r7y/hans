@@ -7,7 +7,7 @@ from pygments import highlight
 from pygments.formatters import Terminal256Formatter
 from pygments.lexers import TextLexer, get_lexer_by_name
 from pygments.util import ClassNotFound
-from core.ui import DK_GREY, COL_END
+from hans.core.ui import DK_GREY, COL_END
 
 def split_table_cells(line: str) -> list[str]:
   """Split a markdown table row into its cells, respecting escaped pipes."""

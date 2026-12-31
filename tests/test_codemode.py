@@ -1,6 +1,6 @@
 import json
 
-from core import codemode
+from hans.core import codemode
 
 
 def test_run_in_monty_returns_result_and_stdout():

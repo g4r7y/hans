@@ -6,7 +6,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from core import config, mcp_client, permissions, providers, shell, state
+from hans.core import config, mcp_client, permissions, providers, shell, state
 
 
 @pytest.fixture(autouse=True)

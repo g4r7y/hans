@@ -3,9 +3,9 @@ import shutil
 import signal
 import subprocess
 import threading
-from core import config, permissions, state
-from core.shell_analysis import analyse_shell_command
-from core.ui import CYAN, YELLOW, DK_GREY, COL_END
+from hans.core import config, permissions, state
+from hans.core.shell_analysis import analyse_shell_command
+from hans.core.ui import CYAN, YELLOW, DK_GREY, COL_END
 
 SHELL_TOOL_NAME = 'run_shell'
 SHELL_TOOL_FUNCTION = f'{config.BUILTIN_SERVER}__{SHELL_TOOL_NAME}'

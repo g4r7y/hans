@@ -1,11 +1,10 @@
-#!/usr/bin/env python3
 import os
 import sys
 import argparse
-from core import state, providers, llm, mcp_client, permissions
-from core.agent import Chat
-from core.render import render_markdown
-from core.ui import BR_GREEN, GREEN, YELLOW, RED, COL_END
+from hans.core import state, providers, llm, mcp_client, permissions
+from hans.core.agent import Chat
+from hans.core.render import render_markdown
+from hans.core.ui import BR_GREEN, GREEN, YELLOW, RED, COL_END
 
 
 def image_to_text(prompt: str, image_filename: str, one_shot: bool):

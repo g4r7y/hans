@@ -1,6 +1,6 @@
 import json
 
-from core import mcp_client, state
+from hans.core import mcp_client, state
 
 
 def test_cwd_placeholder_is_replaced_in_server_config():

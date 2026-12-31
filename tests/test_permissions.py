@@ -1,6 +1,6 @@
 import json
 
-from core import permissions
+from hans.core import permissions
 
 
 def test_permissions_round_trip_through_settings_file(settings_file):

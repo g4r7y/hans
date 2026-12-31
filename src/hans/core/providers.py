@@ -1,6 +1,6 @@
 import json
 import os
-from core import config
+from hans.core import config
 
 # default for all models, unless over-ridden in providers.json
 DEFAULT_MAX_TOKENS = 2048
@@ -136,7 +136,7 @@ def load_providers_config() -> str | None:
     with open(path, 'r') as f:
       config_content = json.load(f)
   except FileNotFoundError:
-    return f'Providers config file not found: {path}. Copy providers.json.example to providers.json and edit it.'
+    return f'Providers config file not found: {path}. Copy config/providers.json.example to {path} and edit it.'
   except json.JSONDecodeError as err:
     return f'Providers config file {path} does not contain valid JSON: {err}'
   err = _validate_providers_config(config_content)

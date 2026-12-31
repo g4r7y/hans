@@ -8,8 +8,8 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from mcp.client.stdio import stdio_client, StdioServerParameters
 from mcp.types import Tool, Root, ListRootsResult
-from core import config, state
-from core.ui import RED, DK_GREY, COL_END
+from hans.core import config, state
+from hans.core.ui import RED, DK_GREY, COL_END
 
 # MCP server config, read from mcp.json file at startup
 server_config: dict = {}

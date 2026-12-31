@@ -1,6 +1,6 @@
 import json
 
-from core import agent, permissions, shell, state
+from hans.core import agent, permissions, shell, state
 
 
 def run(command, **extra):

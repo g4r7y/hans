@@ -1,7 +1,7 @@
 import json
 from pydantic_monty import Monty, CollectString, MontyError
-from core import tools
-from core.ui import DK_GREY, COL_END
+from hans.core import tools
+from hans.core.ui import DK_GREY, COL_END
 
 SEARCH_TOOL = {
   'type': 'function',

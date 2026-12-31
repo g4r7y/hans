@@ -1,6 +1,6 @@
 import os
 import re
-from core import state
+from hans.core import state
 
 # Commands that run another command (or a script) given as an argument, so the command's key says nothing about what will run
 SHELL_WRAPPERS = {

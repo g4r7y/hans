@@ -1,4 +1,4 @@
-from core.usage import new_usage, sum_usage
+from hans.core.usage import new_usage, sum_usage
 
 
 def test_sum_usage_adds_each_counter():

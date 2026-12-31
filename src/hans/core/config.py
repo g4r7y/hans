@@ -1,8 +1,8 @@
 import os
 import re
 
-# config files (providers.json, mcp.json, settings.json) are in the same dir as hans.py, which is the parent of this package
-APP_DIR = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+# config files live under user's home directory. Or you can override with HANS_CONFIG_DIR
+APP_DIR = os.environ.get('HANS_CONFIG_DIR') or os.path.join(os.path.expanduser('~'), '.config', 'hans')
 
 # server name of Hans's built-in tools, so it can't be used for an MCP server
 BUILTIN_SERVER = 'hans'

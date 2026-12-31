@@ -1,7 +1,9 @@
-mcp.json
-providers.json
-settings.json
 *env/
+.venv/
 __pycache__/
-.*
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
 TODO.md

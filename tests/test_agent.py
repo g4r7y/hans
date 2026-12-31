@@ -1,6 +1,6 @@
 import json
 
-from core import agent, llm, shell, state
+from hans.core import agent, llm, shell, state
 
 class EndOfScript(Exception):
   pass

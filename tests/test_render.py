@@ -1,4 +1,4 @@
-from core import render
+from hans.core import render
 
 
 def test_wide_table_is_transposed():

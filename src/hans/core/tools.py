@@ -1,6 +1,6 @@
 import asyncio
-from core import mcp_client, permissions, shell
-from core.ui import RED, COL_END
+from hans.core import mcp_client, permissions, shell
+from hans.core.ui import RED, COL_END
 
 # tools provided by Hans itself, listed alongside the MCP tools
 BUILTIN_TOOLS = [shell.SHELL_TOOL]

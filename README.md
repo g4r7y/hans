@@ -34,12 +34,14 @@ Install required Python libraries, e.g. using venv:
 ```bash
 python3 -m venv ./myenv
 source ./myenv/bin/activate
-pip install -r requirements.txt
+pip install -e .
 ```
 
-Copy `providers.json.example` to `providers.json` and edit it. See [Providers and models](#providers-and-models).
+Config files live in `~/.config/hans/` (override with the `HANS_CONFIG_DIR` environment variable).
 
-Copy `mcp.json.example` to `mcp.json` and edit it, if you want to use MCP tools. See [MCP servers](#mcp-servers).
+Copy `config/providers.json.example` to `~/.config/hans/providers.json` and edit it. See [Providers and models](#providers-and-models).
+
+Copy `config/mcp.json.example` to `~/.config/hans/mcp.json` and edit it, if you want to use MCP tools. See [MCP servers](#mcp-servers).
 
 Set the environment variable(s) referenced as `${VAR}` in `baseUrl` and `apiKey` for the providers you use. 
 For example, for the CloudFlare provider:
@@ -49,13 +51,13 @@ For example, for the CloudFlare provider:
 ## Usage
 
 ```bash
-./hans.py --help
+hans --help
 ```
 
 ### Conversation mode
 
 ```bash
-./hans.py
+hans
 ```
 
 By default, conversation mode is used. In conversation mode, it will continuously prompt the user for input, building up the conversation context.
@@ -63,7 +65,7 @@ By default, conversation mode is used. In conversation mode, it will continuousl
 ### Quick mode
 
 ```bash
-./hans.py -q
+hans -q
 ```
 If -q is given, then quick mode is used, where it prompts the LLM once then exits.
 
@@ -72,19 +74,19 @@ If -q is given, then quick mode is used, where it prompts the LLM once then exit
 You can provide your prompt text as a command line argument. For example:
 
 ```bash
-./hans.py -q Tell me about horses
+hans -q Tell me about horses
 ```
 
 You can also pipe in a prompt from another command. For example:
 
 ```bash
-echo "What colour is the sky?" | ./hans.py -q
+echo "What colour is the sky?" | hans -q
 ```
 
 And you can combine command line arguments with file redirected to stdin:
 
 ```bash
-./hans.py Please can you solve this mathematical problem < maths.txt
+hans Please can you solve this mathematical problem < maths.txt
 ```
 
 ### Image to text mode
@@ -92,13 +94,13 @@ And you can combine command line arguments with file redirected to stdin:
 Use the -i option for image-to-text inference. In this mode, the CloudFlare Workers AI, llava model is used, so you will need to set the CLOUDFLARE_ACCOUNT and CLOUDFLARE_API_TOKEN environment variables.
 
 ```bash
-./hans.py -i horse.png 
+hans -i horse.png 
 ```
 
 You can provide your own prompt for a more specific description:
 
 ```bash
-./hans.py -i horses.jpg Please extract the name and number of each horse
+hans -i horses.jpg Please extract the name and number of each horse
 ```
 
 ### Prompt commands
@@ -135,7 +137,7 @@ Top-level settings (both optional):
 
 You can specify which model to use on startup, rather than using the default model:
 ```bash
-./hans.py --model=cloudflare/gpt-oss-120b
+hans --model=cloudflare/gpt-oss-120b
 ```
 
 You can change model during use with the `/model` command.
@@ -200,7 +202,7 @@ When using MCP servers, exposing every tool definition to the model can use a lo
 Hans supports Code Mode, using a Python sandbox to run model-generated code. To launch it in Code Mode:
 
 ```bash
-./hans.py --codemode
+hans --codemode
 ```
 
 When in Code Mode, Hans will expose just two tools to the model:
@@ -209,18 +211,18 @@ When in Code Mode, Hans will expose just two tools to the model:
 * `execute_code`: runs Python that can call MCP tools with `call_tool(server, tool, args)`. This allows the model to chain several tool calls and process the results in one script, resulting in more efficient token usage.
 
 ```bash
-./hans.py --codemode
+hans --codemode
 ```
 
 Code runs in the [Monty](https://github.com/pydantic/monty) sandbox, which has no file system, environment variable or network access. The only way out is through the `call_tool` API, which enables the model's code to call the MCP tools you have configured, and the built-in shell tool. Each `call_tool` goes through the normal permission checks described above, so the user can approve or deny them. Monty supports a subset of Python (no third-party libraries and a limited standard library). Runs are limited to 10 seconds of execution and 256MB of memory, and output is truncated if too long.
 
 ## Development
 
-`hans.py` is the entry point; the rest of the code is in `core/`.
+`src/hans/cli.py` is the entry point; the rest of the code is in `src/hans/core/`.
 
 Run the tests with:
 
 ```bash
-pip install -r requirements-dev.txt
+pip install -e ".[dev]"
 pytest
 ```

@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from core import llm
+from hans.core import llm
 
 
 def test_parse_usage_openai_style():

@@ -1,6 +1,6 @@
 import os
 
-from core import state
+from hans.core import state
 
 
 def test_is_within_working_dir():

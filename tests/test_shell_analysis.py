@@ -1,6 +1,6 @@
 import pytest
 
-from core.shell_analysis import analyse_shell_command
+from hans.core.shell_analysis import analyse_shell_command
 
 
 def analyse(command):

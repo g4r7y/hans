@@ -1,7 +1,7 @@
 import json
 import os
-from core import config, state
-from core.ui import CYAN, YELLOW, RED, COL_END
+from hans.core import config, state
+from hans.core.ui import CYAN, YELLOW, RED, COL_END
 
 # tool permissions remembered across sessions, keyed by '<server>__<tool>'
 allowed_tools: set[str] = set()

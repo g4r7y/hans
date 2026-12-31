@@ -1,7 +1,7 @@
 import json
 import requests
 from requests.models import HTTPError
-from core.ui import STOP_CHAR, RED, COL_END
+from hans.core.ui import STOP_CHAR, RED, COL_END
 
 
 def as_text(value) -> str | None:

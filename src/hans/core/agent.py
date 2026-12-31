@@ -4,10 +4,10 @@ import sys
 import json
 from prompt_toolkit import PromptSession, ANSI
 from prompt_toolkit.patch_stdout import patch_stdout
-from core import config, state, providers, codemode, llm, mcp_client, shell, tools
-from core.render import StreamPrinter
-from core.usage import new_usage, sum_usage
-from core.ui import (STOP_CHAR, WHITE, BR_GREEN, YELLOW, BR_YELLOW, BR_CYAN, RED, DK_GREY, COL_END)
+from hans.core import config, state, providers, codemode, llm, mcp_client, shell, tools
+from hans.core.render import StreamPrinter
+from hans.core.usage import new_usage, sum_usage
+from hans.core.ui import (STOP_CHAR, WHITE, BR_GREEN, YELLOW, BR_YELLOW, BR_CYAN, RED, DK_GREY, COL_END)
 
 # when size of conversation exceeds this threshold the conversation will be compacted to reduce token usage
 AUTO_COMPACT_THRESHOLD = 25
