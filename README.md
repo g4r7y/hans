@@ -29,24 +29,48 @@ It supports:
 
 ## Setup
 
-Install required Python libraries, e.g. using venv:
+### Quick install
+
+You can install straight from this repo using pipx:
+
+```bash
+pipx install git+https://github.com/g4r7y/hans.git
+```
+
+### Development install
+
+Checkout the project locally, then create and activate a virtual environment with venv:
 
 ```bash
 python3 -m venv ./myenv
 source ./myenv/bin/activate
+```
+
+Then, for an editable install:
+
+```bash
 pip install -e .
 ```
 
-Config files live in `~/.config/hans/` (override with the `HANS_CONFIG_DIR` environment variable).
+### Config files
 
-Copy `config/providers.json.example` to `~/.config/hans/providers.json` and edit it. See [Providers and models](#providers-and-models).
+Config files live in `~/.config/hans/` (override with the `HANS_CONFIG_DIR` environment variable to use a different path).
 
-Copy `config/mcp.json.example` to `~/.config/hans/mcp.json` and edit it, if you want to use MCP tools. See [MCP servers](#mcp-servers).
+* `providers.json` - this is required to define your inference provider and models. See [Providers and models](#providers-and-models).
+  
+  Copy `config/providers.json.example` to `~/.config/hans/providers.json` and edit it.
 
-Set the environment variable(s) referenced as `${VAR}` in `baseUrl` and `apiKey` for the providers you use. 
-For example, for the CloudFlare provider:
-* `CLOUDFLARE_ACCOUNT`: Your CloudFlare account ID
-* `CLOUDFLARE_API_TOKEN`: Your CloudFlare Workers AI API token
+  Set the environment variable(s) referenced as `${VAR}` in `baseUrl` and `apiKey` for the providers you use. 
+  For example, for the CloudFlare provider:
+  * `CLOUDFLARE_ACCOUNT`: Your CloudFlare account ID
+  * `CLOUDFLARE_API_TOKEN`: Your CloudFlare Workers AI API token
+
+* `mcp.json` - this is optional if you want to use MCP tools. See [MCP servers](#mcp-servers).
+
+  Copy `config/mcp.json.example` to `~/.config/hans/mcp.json` and edit it.
+
+* `settings.json` - this will be created when settings are saved, such as permissions.
+
 
 ## Usage
 
